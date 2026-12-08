@@ -1,4 +1,4 @@
-"""The spec's "must never happen" table.
+"""The spec's "must never happen" table, plus model sentinels and docs.
 
 1. v1 writes nowhere but ~/.cache/cck/      -> HOME snapshot before/after
 2. only allow-listed claude subcommands run -> fake claude argv log
@@ -6,34 +6,26 @@
 4. CJK text in the UI                       -> scan cck/*.py
 """
 
-import io
+import ast
+import copy
 import json
 import os
 import re
+import shutil
 import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
+from helpers import ROOT, Base, run, run_json  # noqa: E402
 from cck import cli, sources, tui  # noqa: E402
+from cck import model as M  # noqa: E402
+
 
 ALLOWED = (["plugin", "list", "--json"], ["agents", "--json"])
-CJK = re.compile("[⺀-鿿가-힯豈-﫿＀-￯　-〿"
+CJK = re.compile("[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f"
                  "\U00020000-\U0002fa1f]")
-
-
-def run(argv):
-    out = io.StringIO()
-    code = cli.main(argv, out=out)
-    return code, out.getvalue()
-
-
-def run_json(argv):
-    code, text = run(argv)
-    return json.loads(text)
 
 
 def all_commands(fx):
@@ -135,7 +127,6 @@ class BrokenSourcesTest(unittest.TestCase):
         os.remove(self.fx.path(".claude.json"))
         st = self.states()
         self.assertEqual(st[F.SUPERPOWERS]["usage"]["count"], "unknown")
-        import shutil
         shutil.rmtree(self.fx.path(".claude"))
         self.smoke_all()
         d = run_json(["sessions", "--json"])
@@ -227,6 +218,25 @@ class BrokenSourcesTest(unittest.TestCase):
         self.smoke_all()
 
 
+class MalformedAgentsTest(Base):
+    """Bad sessionId / cwd types must not crash."""
+
+    def test_bad_types(self):
+        bad = [{"sessionId": 12345, "cwd": "/tmp"},
+               {"sessionId": "abc", "cwd": ["x"]},
+               {"sessionId": ["a"], "cwd": "/tmp"},
+               {"sessionId": None, "id": 7, "cwd": {"a": 1}}]
+        self.edit_data(lambda d: d["agents"].extend(bad))
+        data = run_json(["sessions", "--json"])
+        self.assertEqual(len(data["sessions"]), 2 + len(bad))
+        code, _ = run(["sessions"])
+        self.assertEqual(code, 0)
+        app = tui.App(self.home)
+        for _ in range(10):
+            app.handle_key("down")
+            app.render(24, 80)
+
+
 class NoCjkTest(unittest.TestCase):
     def test_package_has_no_cjk(self):
         pkg = os.path.join(ROOT, "cck")
@@ -249,6 +259,48 @@ class NoCjkTest(unittest.TestCase):
                                           tui.CLOSE_TEXT])
         self.assertIsNone(CJK.search(text))
         self.assertIsNone(CJK.search(cli.build_parser().format_help()))
+
+
+class ModelTest(unittest.TestCase):
+    def test_sentinels(self):
+        self.assertEqual(str(M.UNKNOWN), "unknown")
+        self.assertFalse(M.UNKNOWN)
+        self.assertIs(copy.deepcopy(M.UNKNOWN), M.UNKNOWN)
+        self.assertIsNot(M.UNKNOWN, M.NA)
+        self.assertIs(copy.copy(M.UNKNOWN), M.UNKNOWN)
+        self.assertEqual(repr(M.UNKNOWN), "UNKNOWN")
+
+    def test_to_jsonable(self):
+        p = M.Plugin(id="a@m", name="a", marketplace="m")
+        st = M.PluginState(plugin=p, mark=M.MARK_GLOBAL, src=M.LAYER_USER,
+                           tokens=M.NA)
+        d = M.to_jsonable(st)
+        json.dumps(d)
+        self.assertEqual(d["tokens"], "n/a")
+        self.assertEqual(d["plugin"]["version"], "unknown")
+        self.assertEqual(d["mark"], "G")
+
+
+# model.py documents the current interface and every public function
+class InterfaceDocTest(unittest.TestCase):
+    def test_doc(self):
+        with open(M.__file__, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("session_details(sessions: list[Session] | None = None)"
+                      " -> list[SessionDetail] | UNKNOWN", text)
+        self.assertNotIn("case-insensitive substring", text)
+        self.assertIn("every\n    # term appears", text)
+
+    def test_public_functions_documented(self):
+        doc = M.__doc__
+        for mod in ("sources", "resolve"):
+            with open(os.path.join(ROOT, "cck", mod + ".py"), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for n in tree.body:
+                if isinstance(n, ast.FunctionDef) and not n.name.startswith("_"):
+                    self.assertIn(n.name + "(", doc, "%s.%s" % (mod, n.name))
+        self.assertIn("(alias)", doc)
+        self.assertIn("name only", doc)
 
 
 if __name__ == "__main__":

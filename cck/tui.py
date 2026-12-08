@@ -7,7 +7,10 @@ curses is imported only inside run().
 
 import os
 import re
+import sys
 import textwrap
+import threading
+import time
 import unicodedata
 
 from . import resolve, sources
@@ -17,7 +20,13 @@ from .model import (
     LAYER_USER_COMMANDS, NA, SRC_ABBR, UNKNOWN, UNKNOWN_SHORT,
 )
 
+_T0 = time.monotonic()
+OPEN_MARK, CLOSED_MARK = "▾", "▸"   # tree nodes ("v" / ">" in ASCII mode)
 MIN_W, MIN_H = 60, 14
+PENDING = "pending"   # a value still loading in the background (tok column: "…")
+# Loader job kinds, in the order the header names them while they load.
+LOADING = ("sessions", "diffs", "plugins", "skills", "tokens")
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"   # header while loading; "|/-\\" in ASCII mode
 LEGEND_PLUGINS = ("[G]user [P]project [x]off here [ ]off [=]r/o [-]r/o off [!]missing"
                   " *=update unk=unknown ·=n/a")
 # In ~ the project settings file is the user settings file: [G] means "on here".
@@ -34,7 +43,7 @@ LEGEND_TAIL = "unk=unknown ·=n/a"
 CLOSE_TEXT = "j/k scroll, space/b page, g/G top/end; any other key closes."
 BUNDLED_SEARCH_NOTE = ("(bundled skills are searched only if a recent session "
                        "loaded them)")
-KEYS_LINE = "tab pane  / search  e explain  t tmux info  r reload  h help  q quit"
+KEYS_LINE = "tab pane  enter/z fold  / search  e explain  t tmux  r reload  h help  q quit"
 SEARCH_KEYS_LINE = "type to filter  enter keep filter  esc clear  backspace delete"
 # Compact variants for panes narrower than the full lines (60 to 79 columns).
 # Every plugin mark and the "*" update flag stay in each variant; the TINY
@@ -44,7 +53,7 @@ LEGEND_PLUGINS_SHORT = ("[G]user [P]proj off:[ ][x]here [=]r/o [-]r/o off [!]mis
 LEGEND_PLUGINS_TINY = "[G]user [P]proj [=]r/o [!]miss *upd off:[ ][x]here [-]r/o"  # 57
 LEGEND_HOME_TINY = "[G]on here [ ]off [=]r/o [-]r/o off [!]miss *=upd"
 LEGEND_SESSION_SHORT = "+appear -vanish ?no src n/c=not compared unk=unkn ·=n/a"
-KEYS_LINE_SHORT = "tab pane / search e explain t tmux r reload h help q quit"
+KEYS_LINE_SHORT = "tab pane / search e explain t tmux r reload h help q quit"  # 57
 SEARCH_KEYS_LINE_SHORT = "type to filter  enter keep  esc clear  backspace delete"
 HELP_TEXT = [
     "cck is read-only: it never changes settings or other sessions.",
@@ -55,8 +64,13 @@ HELP_TEXT = [
     "                 the explain and tmux overlays)",
     "  home/end, g/G  first / last row",
     "  tab            switch pane",
-    "  enter          expand or collapse a plugin's skills",
-    "  /              search plugins and skills (esc ends)",
+    "  enter, space   open or close the selected node (group, plugin,",
+    "                 directory) in the right pane",
+    "  right / left   open / close it; left on a skill or a closed node",
+    "                 moves to the node above it",
+    "  z              open every node, or close them all if all are open",
+    "  /              search plugins and skills (esc ends); in a session,",
+    "                 skills by name or description, opening their nodes",
     "  e              explain the selected plugin or skill",
     "  t              show tmux info of the selected session",
     "  r              reload everything",
@@ -80,15 +94,34 @@ HELP_TEXT = [
     "  st      mark (above)",
     "  ver     installed version    latest  from the local marketplace copy",
     "  uses    times used, as counted by Claude Code",
-    "  tok     always-on token estimate (from claude plugin details)",
+    "  tok     always-on token estimate (from claude plugin details;",
+    "          … while that still runs in the background)",
     "  src     the deciding settings layer: user, proj (project), locl",
     "          (local); or where it comes from: acct (account sync),",
     "          bltn (built-in), skls (~/.claude/skills), pskl (project",
     "          .claude/skills), ucmd (~/.claude/commands), pcmd (project",
     "          .claude/commands), bndl (bundled with Claude Code)",
     "  act     loaded in the session now    exp  expected from settings",
+    "  status  why a session row differs (the full reason: e):",
+] + ["          %-8s %s" % pair for pair in resolve.STATUS_TEXT] + [
+    "  3/4     on a node: skills loaded / expected (n/c ones included)",
     "",
     "Session detail",
+    "  A tree, two columns of indent per level (" + OPEN_MARK + " open, " + CLOSED_MARK
+    + " closed):",
+    "  NEEDS ATTENTION   every + - ? n/c row, with its plugin prefix;",
+    "                    shown only when there is one",
+    "  Bundled with Claude Code <version>   bndl; comes with Claude Code;",
+    "                    starts closed",
+    "  Plugins           one node per plugin: mark, version, loaded/",
+    "                    expected; account-synced (anthropic-skills) and",
+    "                    built-in ones too; start closed (rows that need",
+    "                    attention are in NEEDS ATTENTION)",
+    "  Your skills & commands   ~/.claude and this directory's .claude",
+    "                    skills and commands, one node per directory",
+    "  A closed node's status column counts what needs attention below",
+    "  it (+2 -1 n/c9). The description bar says what a skill does",
+    "  (e shows all of it); its status is in the columns.",
     "  d       diff: + would appear after reload, - would disappear,",
     "          ? loaded but no known source; blank when the row is not a",
     "          difference (a not-compared row shows exp unk)",
@@ -121,7 +154,8 @@ _CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 BOX_ASCII = str.maketrans({"─": "-", "│": "|", "┌": "+", "┐": "+",
                            "└": "+", "┘": "+", "├": "+", "┤": "+",
-                           "┴": "+", "┬": "+", "·": ".", "…": "~"})
+                           "┴": "+", "┬": "+", "·": ".", "…": "~", "▾": "v", "▸": ">",
+                           **dict(zip(SPINNER, "|/-\\|/-\\|/"))})
 
 
 # ---------------------------------------------------------------- text helpers
@@ -190,6 +224,8 @@ def fmt_count(usage):
 
 
 def fmt_tokens(t):
+    if t is PENDING:
+        return "…"
     u = unk(t)
     if u is not None:
         return u
@@ -491,6 +527,82 @@ GROUP_TEXT = {
 }
 
 
+SESSION_GROUP_TEXT = {
+    "group:attention": ("Skills whose loaded state differs from the settings (+ - ?) or "
+                        "could not be compared (n/c); e explains a row."),
+    "group:bundled": ("Skills compiled into Claude Code; they come with the version the "
+                      "session runs and cannot be uninstalled."),
+    "group:plugins": ("Skills of installed plugins, including account-synced and built-in "
+                      "ones; enabledPlugins turns a plugin on or off."),
+    "group:yours": ("Your own skills and commands: ~/.claude/skills and commands, and this "
+                    "directory's .claude/skills and commands."),
+    "group:other": "Loaded names that no known source provides.",
+}
+
+
+def node_lines(node, home=None):
+    """Explain overlay of a session tree node that is not a plugin: what
+    the group is, its counts, and every row below it that needs attention
+    with its full reason."""
+    text = SESSION_GROUP_TEXT.get(node.key) or GROUP_TEXT.get(node.src, node.description)
+    title = short_path(node.title, home) if node.kind == "dir" else node.title
+    lines = [title, text or ""]
+    if node.key != "group:attention":
+        lines += ["", "loaded %d of %d expected (n/c included)" % (node.loaded,
+                                                                   node.expected)]
+    leaves = [x for x in resolve._leaves(node.children) if x.diff]
+    if leaves:
+        lines += ["", "Needs attention:"]
+    for x in leaves:
+        lines.append("  %s %s [%s]: %s" % (x.diff, x.title, fmt_src(x.src), x.reason))
+    return lines
+
+
+def plugin_text(p):
+    """'<id>: what it does' for the description bar (plugin.json or
+    marketplace description, and the MCP servers it brings)."""
+    text = "%s: %s" % (p.id, p.description or resolve.NO_DESCRIPTION)
+    if p.mcp_servers:
+        text += " MCP servers it brings: %s." % ", ".join(p.mcp_servers)
+    return text
+
+
+def row_description(row):
+    """The full description of a plugin or skill row (for e)."""
+    if row["kind"] == "plugin":
+        return plugin_text(row["state"].plugin).split(": ", 1)[1]
+    if row["kind"] == "skill":
+        s, st = row["skill"], row["state"]
+        if s.source == LAYER_BUNDLED:
+            return resolve.skill_description(bundled=s.description)
+        return resolve.skill_description(frontmatter=s.description,
+                                         plugin=st.plugin if st is not None else None)
+    return row["node"].description
+
+
+def skill_status_text(s):
+    """Sentences about a project-view skill's status (override, bundled
+    off, shadowed, seen in); shown by e, not in the description bar."""
+    ov = " Override: %s." % s.override if isinstance(s.override, str) else ""
+    if isinstance(s.override_ignored, str):
+        ov = (" skillOverrides %r is set but has no effect on plugin skills."
+              % s.override_ignored)
+    if s.off_by is UNKNOWN:
+        ov += " Unknown: %s, so whether it loads here is unknown." % (
+            resolve.BUNDLED_OFF_UNKNOWN)
+    elif getattr(s, "off_by", None):
+        ov += (" Off: disableBundledSkills is true in %s (inferred from the "
+               "Claude Code executable, not tested)." % resolve.LAYER_TEXT.get(
+                   s.off_by, s.off_by))
+    if getattr(s, "shadowed_by", None):
+        ov += (" Shadowed: a %s of the same name takes precedence, so this "
+               "one is not loaded." % resolve.shadow_text(s.shadowed_by))
+    if getattr(s, "seen_in", None):
+        ov += (" The newest session in this directory did not load it; seen "
+               "in %s." % resolve.seen_text(s.seen_in))
+    return ov + " Used %s." % resolve._uses(s.usage)
+
+
 def _group_title(src):
     return GROUP_TITLES.get(src, "user skills")
 
@@ -509,88 +621,120 @@ def _skill_row(skill, width, st):
     else:
         src = off or skill.source
     return {"kind": "skill", "sel": True, "skill": skill, "state": st,
+            "parent": st.plugin.id if st is not None else "group:" + skill.source,
             "text": skill_row_text(skill, width, src)}
 
 
+# Session view columns after the name: (column, width).
+_SESSION_COLS = (("act", 3), ("exp", 3), ("src", 4), ("status", 8))
+
+
+def _session_line(width, d, name, cols):
+    """' d   name  act exp src  status' (cols: column -> text; a "k/n"
+    count spans act and exp)."""
+    nw = max(6, width - 1 - 4 - sum(w + 1 for _, w in _SESSION_COLS))
+    parts = [fit(d, 3), fit(name, nw)]
+    if "count" in cols:
+        parts.append(fit(cols["count"], 7, "right"))
+    else:
+        parts += [fit(cols.get("act", ""), 3), fit(cols.get("exp", ""), 3)]
+    parts += [fit(cols.get("src", ""), 4), fit(cols.get("status", ""), 8)]
+    return fit(" " + " ".join(parts), width)
+
+
 def session_header(width):
-    name = max(6, width - 1 - 2 - 4 - 4 - 4 - 4)
-    return fit(" " + " ".join([fit("d", 2), fit("skill", name), fit("act", 4),
-                               fit("exp", 4), fit("src", 4)]), width)
+    return _session_line(width, "d", "skill", {c: c for c, _ in _SESSION_COLS})
 
 
-def _session_row(kind, name, act, exp, src, reason, width):
-    w = max(6, width - 1 - 2 - 4 - 4 - 4 - 4)
-    text = " " + " ".join([fit(kind, 2), fit(name, w), fit(act, 4), fit(exp, 4),
-                           fit(fmt_src(src), 4)])
-    return {"kind": "sskill", "sel": True, "name": name, "reason": reason,
-            "text": fit(text, width)}
+def _aggregate(node):
+    """'+2 -1 n/c9' (without spaces when longer than the 8-column status
+    column): the diff kinds among a node's leaves ("" if none)."""
+    counts = {}
+    for x in resolve._leaves(node.children):
+        if x.diff:
+            counts[x.diff] = counts.get(x.diff, 0) + 1
+    parts = ["%s%d" % (k, counts[k]) for k in resolve.DIFF_ORDER if k in counts]
+    text = " ".join(parts)
+    return text if len(text) <= 8 else "".join(parts)
 
 
-def session_rows(detail, width):
-    """Rows for Session detail: diffs first, then names the diff could not
-    judge (with resolve's reason), then skills that match. A plugin
-    skill's source is the layer that turned its plugin on (set by resolve)."""
+def default_open(node):
+    """Groups and directories start open; plugins and Bundled start closed
+    (their counts are on the row, and every row that needs attention is
+    already in NEEDS ATTENTION)."""
+    return node.kind != "plugin" and node.key != "group:bundled"
+
+
+def _node_matches(node, terms):
+    if node.kind == "skill":
+        return resolve.matches(terms, node.title, node.description)
+    return any(_node_matches(c, terms) for c in node.children)
+
+
+def _container_title(node, avail, home):
+    if node.kind == "plugin":
+        mark = fmt_mark(node.mark) if node.mark is not None else "   "
+        ver = "" if node.version is None else " " + fmt_version(node.version)
+        return "%s %s%s" % (mark, node.title, ver)
+    if node.kind == "dir":
+        return short_path(node.title, home, avail)
+    if node.short and dwidth(node.title) > avail:
+        return node.short
+    return node.title
+
+
+def session_rows(detail, width, open_state=None, query="", home=None):
+    """Rows for Session detail: the tree of resolve.session_tree (NEEDS
+    ATTENTION, bundled, plugins, your skills & commands), two columns of
+    indent per level. open_state: node key -> open (else default_open).
+    A query keeps the skills that match (name or description) and opens
+    every node above them."""
     rows = []
-    loaded, exp, diffs = detail.loaded, detail.expected, detail.diffs
-    if loaded is UNKNOWN:
+    if detail.loaded is UNKNOWN:
         why = ("no transcript found" if not detail.session.transcript
                else "transcript has no skill listing or cannot be read")
         rows.append({"kind": "note", "sel": False,
                      "text": fit("  loaded skills: unknown (%s)" % why, width)})
-    if exp is UNKNOWN:
+    if detail.expected is UNKNOWN:
         rows.append({"kind": "note", "sel": False,
                      "text": fit("  expected skills: unknown", width)})
-    exp_src = {}
-    for n, b in (detail.bundled or {}).items():
-        exp_src[n] = (LAYER_BUNDLED, resolve.bundled_text(b))
-    if exp is not UNKNOWN:
-        for s in exp.skills:
-            if s.plugin_id:
-                src = s.source if s.source in SRC_ABBR else UNKNOWN
-                exp_src[s.name] = (src, "from plugin %s" % s.plugin_id)
-            else:
-                exp_src[s.name] = (s.source, "from %s" % resolve.LAYER_TEXT.get(
-                    s.source, s.source))
-    loaded_set = set(loaded) if loaded is not UNKNOWN else set()
-    seen = set()
-    if diffs is not UNKNOWN:
-        for d in diffs:
-            seen.add(d.name)
-            act = "yes" if d.name in loaded_set else "no"
-            # "+" is expected and not loaded; "-" and "?" are loaded but not
-            # expected (a bundled name hidden by skillOverrides included).
-            e = "yes" if d.kind == DIFF_ADD else "no"
-            rows.append(_session_row(d.kind, d.name, act, e, d.src, d.reason, width))
-    skipped = {x.name: x.reason for x in (getattr(detail, "not_compared", None) or [])}
-    names = list(loaded) if loaded is not UNKNOWN else []
-    names += [n for n in exp_src if n not in loaded_set]
-    # Names the diff could not judge come right after the diffs, so they
-    # are not lost at the bottom of a long list of matches.
-    names.sort(key=lambda n: n not in skipped)
-    for n in names:
-        if n in seen:
-            continue
-        seen.add(n)
-        act = "yes" if n in loaded_set else ("unk" if loaded is UNKNOWN else "no")
-        if n in exp_src and n in skipped and loaded is not UNKNOWN:
-            # Expected but maybe never loaded, or loaded (a bundled skill)
-            # while a setting that could turn it off is unknown.
-            src, e, reason = exp_src[n][0], "unk", skipped[n]
-        elif n in exp_src:
-            src, origin = exp_src[n]
-            e = "yes"
-            reason = "expected (%s) and loaded" % origin
-            if src == LAYER_BUNDLED:
-                reason = "loaded; %s" % origin
-            if loaded is UNKNOWN:
-                reason = "expected (%s); loaded state unknown" % origin
-        elif exp is UNKNOWN:
-            src, e, reason = UNKNOWN, "unk", "loaded; expected skills unknown"
-        else:
-            src, e = UNKNOWN, "unk"
-            reason = skipped.get(n) or "loaded; not compared."
-        rows.append(_session_row("", n, act, e, src, reason, width))
-    if not rows:
+    tree = detail.tree or resolve.session_tree(detail)
+    terms = resolve.query_terms(query) if query else None
+    open_state = open_state or {}
+    nw = max(6, width - 1 - 4 - sum(w + 1 for _, w in _SESSION_COLS))
+
+    def visit(node, depth, parent):
+        if terms and not _node_matches(node, terms):
+            return
+        pad = "  " * depth
+        if node.kind == "skill":
+            label = node.short if parent and parent.kind == "plugin" and node.short \
+                else node.title
+            rows.append({"kind": "sskill", "sel": True, "name": node.title, "node": node,
+                         "reason": node.reason, "parent": parent.key if parent else None,
+                         "text": _session_line(width, node.diff, pad + label, {
+                             "act": node.act, "exp": node.exp,
+                             "src": fmt_src(node.src) if node.src is not None else "",
+                             "status": node.status})})
+            return
+        is_open = True if terms else open_state.get(node.key, default_open(node))
+        title = _container_title(node, nw - len(pad) - 2, home)
+        count = "" if node.key == "group:attention" else "%d/%d" % (node.loaded,
+                                                                     node.expected)
+        rows.append({"kind": "snode", "sel": True, "key": node.key, "node": node,
+                     "open": is_open, "parent": parent.key if parent else None,
+                     "text": _session_line(width, "", "%s%s %s" % (
+                         pad, OPEN_MARK if is_open else CLOSED_MARK, title), {
+                             "count": count,
+                             "src": fmt_src(node.src) if node.src is not None else "",
+                             "status": _aggregate(node)})})
+        if is_open:
+            for c in node.children:
+                visit(c, depth + 1, node)
+
+    for node in tree:
+        visit(node, 0, None)
+    if not any(r["kind"] in ("sskill", "snode") for r in rows) and not terms:
         rows.append({"kind": "empty", "sel": False, "text": fit("  no skills", width)})
     return rows
 
@@ -703,11 +847,12 @@ def mcp_text(detail):
 LEFT_NARROW = 24   # left pane width below 100 columns
 
 
-def left_items(projects, sessions, home, badges=None, not_compared=None):
+def left_items(projects, sessions, home, badges=None, not_compared=None, loading=False):
     """Left pane items: dicts with kind header / project / session / info.
     badges: project path -> "+1P -1x" ("" or absent: matches user settings).
     not_compared: session id -> number of loaded names the diff could not
-    judge; a non-zero count gets an info line, as pending does."""
+    judge; a non-zero count gets an info line, as pending does. sessions
+    None: the list is loading; loading: the diffs are (pending "…")."""
     items = [{"kind": "header", "sel": False, "text": " PROJECTS"}]
     for p in projects:
         items.append({"kind": "project", "sel": True, "project": p})
@@ -716,7 +861,9 @@ def left_items(projects, sessions, home, badges=None, not_compared=None):
             items.append({"kind": "info", "sel": False, "text": "    " + badge})
     items.append({"kind": "blank", "sel": False, "text": ""})
     items.append({"kind": "header", "sel": False, "text": " SESSIONS"})
-    if sessions is UNKNOWN:
+    if sessions is None:
+        items.append({"kind": "info", "sel": False, "text": "  loading…"})
+    elif sessions is UNKNOWN:
         items.append({"kind": "info", "sel": False, "text": "  unknown"})
     elif not sessions:
         items.append({"kind": "info", "sel": False, "text": "  none"})
@@ -725,7 +872,9 @@ def left_items(projects, sessions, home, badges=None, not_compared=None):
             items.append({"kind": "session", "sel": True, "session": s})
             p = s.pending
             info = []
-            if p is UNKNOWN or (isinstance(p, dict) and any(p.values())):
+            if loading:
+                info.append("pending …")
+            elif p is UNKNOWN or (isinstance(p, dict) and any(p.values())):
                 info.append(fmt_pending(p))
             n = (not_compared or {}).get(s.session_id) or 0
             if n:
@@ -767,45 +916,120 @@ def left_text(item, width, home, selected):
 
 # ---------------------------------------------------------------- data loading
 
-class Loader:
-    """Fetches data through resolve/sources and caches it per key."""
+def timing(event):
+    """With CCK_TIMING set, append "<seconds since start> <event>" to
+    ~/.cache/cck/timing.log (stderr belongs to curses)."""
+    if not os.environ.get("CCK_TIMING"):
+        return
+    try:
+        os.makedirs(sources.cache_dir(), exist_ok=True)
+        with open(os.path.join(sources.cache_dir(), "timing.log"), "a") as f:
+            f.write("%.3f %s\n" % (time.monotonic() - _T0, event))
+    except OSError:
+        pass
 
-    def __init__(self):
+
+class Loader:
+    """Fetches data through resolve/sources and caches it per key.
+
+    With background=True (the curses UI) every slow value is computed once
+    in a daemon thread: the getters return None until it is ready, busy()
+    names what is still loading, and version changes whenever a job ends,
+    so the UI can draw at once and repaint as data arrives. Without it (the
+    default, used by tests) the getters compute inline and never return
+    None."""
+
+    def __init__(self, background=False):
+        self.background = background
+        self._lock = threading.Lock()
+        self.version = 0
         self.reset()
 
     def reset(self):
         sources.reset_memo()
-        self._overview = {}
-        self._detail = None
+        with self._lock:
+            self._jobs = {}   # key -> job dict; threads of older jobs are ignored
+            self.version += 1
         self._projects = None
-        self._groups = {}
-        self._warm = None   # resolve.prefetch_bundled thread since the last reset
+        if self.background:
+            # "claude plugin list" (about 0.6 s; most data waits for it),
+            # then "plugin details" (seconds when not cached), and the
+            # bundled-skill check (seconds per executable when not cached)
+            # start before anything asks for them.
+            resolve.prefetch_list(details=True)
+            resolve.prefetch_bundled()
+
+    def _get(self, key, fn):
+        """fn()'s value once ready, else None (background only). An
+        exception in fn is raised here, where the UI shows it."""
+        with self._lock:
+            job = self._jobs.get(key)
+            new = job is None
+            if new:
+                job = self._jobs[key] = {"done": False, "value": None, "error": None}
+        if new:
+            if self.background:
+                threading.Thread(target=self._run, args=(key, job, fn), daemon=True,
+                                 name="cck-%s" % key[0]).start()
+            else:
+                self._run(key, job, fn)
+        if job["error"] is not None:
+            raise job["error"]
+        return job["value"] if job["done"] else None
+
+    def _run(self, key, job, fn):
+        try:
+            value, error = fn(), None
+        except Exception as e:   # shown by the UI, never lost in a thread
+            value, error = None, e
+        with self._lock:
+            job["value"], job["error"], job["done"] = value, error, True
+            self.version += 1
+        timing("ready " + " ".join(str(k) for k in key))
+
+    def busy(self):
+        """Labels of the kinds of data still loading ([] when idle)."""
+        with self._lock:
+            kinds = {k[0] for k, j in self._jobs.items() if not j["done"]}
+        return [k for k in LOADING if k in kinds]
 
     def projects(self):
         if self._projects is None:
             self._projects = [p for p in sources.projects() if p.exists] or []
         return self._projects
 
+    def sessions(self):
+        """The session list (claude agents --json; fast), or None."""
+        return self._get(("sessions",), resolve.session_list)
+
     def session_details(self):
-        if self._detail is None:
-            self._detail = resolve.session_details()
-        return self._detail
+        """Diffs of the listed sessions (their pending counts get filled),
+        UNKNOWN if the list failed, or None while either loads."""
+        sessions = self.sessions()
+        if sessions is None or sessions is UNKNOWN:
+            return sessions
+        return self._get(("diffs",), lambda: resolve.session_details(sessions))
 
     def overview(self, d):
-        if d not in self._overview:
-            if self._warm is None:
-                self._warm = resolve.prefetch_bundled()
-            self._overview[d] = resolve.overview(d)
-        return self._overview[d]
+        """The overview of d without waiting for tokens: each plugin's
+        tokens come from cached_tokens, PENDING until its "plugin details"
+        ran (a background job started with the overview)."""
+        ov = self._get(("plugins", d), lambda: resolve.overview(d, with_tokens=False))
+        if ov is None:
+            return None
+        def tokens():
+            resolve.prefetch_tokens(ov.states)
+            return True
+        done = self._get(("tokens", d), tokens)
+        for st in ov.states:
+            known, tokens = resolve.cached_tokens(st)
+            st.tokens = tokens if known or done else PENDING
+        return ov
 
     def groups(self, states=None, d=None):
         """User, account and bundled skill groups, with the skillOverrides
         values of directory d, cached per directory."""
-        if d not in self._groups:
-            if self._warm is not None:
-                self._warm.join()
-            self._groups[d] = resolve.extra_skill_groups(states, d)
-        return self._groups[d]
+        return self._get(("skills", d), lambda: resolve.extra_skill_groups(states, d))
 
     def badge(self, d):
         return resolve.project_badge(d)
@@ -828,7 +1052,8 @@ class App:
         self.left_sel = 0
         self.right_sel = 0
         self.right_top = 0
-        self.expanded = set()
+        self.expanded = set()      # project view: open plugin and group keys
+        self.open = {}             # session view: node key -> open (else default_open)
         self.query = ""
         self.searching = False
         self._overlay = None       # (title, [lines]) or None
@@ -859,18 +1084,14 @@ class App:
             from .model import Project
             projects.insert(0, Project(path=self.start_dir, encoded="", exists=True))
         self.projects = projects
-        details = self.loader.session_details()
-        self.details = details
-        self.sessions = UNKNOWN if details is UNKNOWN else [d.session for d in details]
-        badges = {}
+        self.badges = {}
         badge = getattr(self.loader, "badge", None)
         if badge is not None:
             for p in self.projects:
                 if p.exists:
-                    badges[p.path] = badge(p.path)
-        nc = {} if details is UNKNOWN else {
-            d.session.session_id: len(d.not_compared or []) for d in details}
-        self.items = left_items(self.projects, self.sessions, self.home, badges, nc)
+                    self.badges[p.path] = badge(p.path)
+        self.details = self._synced = None
+        self._sync(force=True)
         sel = [i for i, it in enumerate(self.items) if it["sel"]]
         self.left_sel = sel[0] if sel else 0
         if self.start_dir:
@@ -879,6 +1100,30 @@ class App:
                         os.path.realpath(self.start_dir):
                     self.left_sel = i
                     break
+
+    def _sync(self, force=False):
+        """Build the left pane (force), and again when the session list and
+        then the session diffs have loaded. The projects come first, so a
+        selected project keeps its index."""
+        if self.details is not None and not force:
+            return
+        sessions = details = UNKNOWN
+        try:
+            sessions = self.loader.sessions()   # None while loading
+            details = None if sessions is None else self.loader.session_details()
+        except Exception as e:   # a failed job: unknown, and say why (keys still work)
+            self.status = "error loading sessions: %s" % e
+        state = (sessions is None, details is None)
+        if state == self._synced and not force:
+            return
+        self._synced = state
+        self.sessions, self.details = sessions, details
+        nc = {} if details is None or details is UNKNOWN else {
+            d.session.session_id: len(d.not_compared or []) for d in details}
+        self.items = left_items(self.projects, sessions, self.home, self.badges, nc,
+                                loading=details is None)
+        if not self.items[min(self.left_sel, len(self.items) - 1)]["sel"]:
+            self.left_sel = next((i for i, it in enumerate(self.items) if it["sel"]), 0)
 
     def current(self):
         if not self.items or not self.items[self.left_sel]["sel"]:
@@ -895,7 +1140,8 @@ class App:
 
     def current_detail(self):
         it = self.current()
-        if it is None or it["kind"] != "session" or self.details is UNKNOWN:
+        if it is None or it["kind"] != "session" or self.details is UNKNOWN \
+                or self.details is None:
             return None
         for d in self.details:
             if d.session is it["session"]:
@@ -909,24 +1155,28 @@ class App:
         if it["kind"] == "session":
             d = self.current_detail()
             if d is None:
-                return []
-            rows = session_rows(d, width)
-            if self.query:
-                terms = resolve.query_terms(self.query)
-                rows = [r for r in rows
-                        if r["kind"] != "sskill" or resolve.matches(terms, r["name"])]
-                if not any(r["kind"] == "sskill" for r in rows):
-                    rows.append({"kind": "empty", "sel": False, "text": fit(
-                        "  no skill in this session matches %r" % self.query, width)})
+                return [] if self.details is not None else [{
+                    "kind": "empty", "sel": False, "text": fit("  loading skills…", width)}]
+            rows = session_rows(d, width, self.open, self.query, self.home)
+            if self.query and not any(r["kind"] == "sskill" for r in rows):
+                rows.append({"kind": "empty", "sel": False, "text": fit(
+                    "  no skill in this session matches %r" % self.query, width)})
             return rows
         d = it["project"].path
         ov = self.loader.overview(d)
-        return overview_rows(ov, self.expanded, width, self.query,
-                             self.loader.groups(ov.states, d))
+        if ov is None:
+            return [{"kind": "empty", "sel": False, "text": fit("  loading plugins…", width)}]
+        groups = self.loader.groups(ov.states, d)
+        rows = overview_rows(ov, self.expanded, width, self.query, groups)
+        if groups is None:
+            rows.append({"kind": "empty", "sel": False, "text": fit(
+                "  loading skills…", width)})
+        return rows
 
     # -------------------------------------------------- keys
     def handle_key(self, key):
         """key: 'up','down','tab','enter','esc','backspace','resize' or one char."""
+        self._sync()
         if self.too_small:
             # The too-small screen offers only "q quit"; other keys would
             # change state the user cannot see.
@@ -966,8 +1216,12 @@ class App:
         elif key == "tab":
             self.focus = "right" if self.focus == "left" else "left"
             self.right_sel = self._first_right(0)
-        elif key == "enter":
+        elif key in ("enter", " "):
             self._toggle()
+        elif key in ("left", "right"):
+            self._fold(key == "right")
+        elif key == "z":
+            self._fold_all()
         elif key == "/":
             self.searching = True
             self.focus = "right"
@@ -1067,8 +1321,67 @@ class App:
             return
         row = self.selected_row()
         if row and row["kind"] in ("plugin", "group"):
-            key = row["key"]
-            self.expanded.symmetric_difference_update({key})
+            self.expanded.symmetric_difference_update({row["key"]})
+        elif row and row["kind"] == "snode":
+            self.open[row["key"]] = not row["open"]
+
+    def _is_open(self, row):
+        return row["open"] if row["kind"] == "snode" else row["key"] in self.expanded
+
+    def _set_open(self, row, value):
+        if row["kind"] == "snode":
+            self.open[row["key"]] = value
+        elif value:
+            self.expanded.add(row["key"])
+        else:
+            self.expanded.discard(row["key"])
+
+    def _fold(self, expand):
+        """right opens the selected node; left closes it, or on a closed
+        node or a skill moves to the node above it."""
+        row = self.selected_row()
+        if self.focus != "right" or row is None:
+            return
+        if row["kind"] in ("plugin", "group", "snode"):
+            if expand != self._is_open(row):
+                self._set_open(row, expand)
+                return
+        if not expand and row.get("parent"):
+            rows = self.right_rows(80)
+            for i in range(self.right_sel - 1, -1, -1):
+                if rows[i].get("key") == row["parent"]:
+                    self.right_sel = i
+                    break
+
+    def _fold_all(self):
+        """z: open every node if any is closed, else close them all; the
+        selected node stays selected."""
+        rows = self.right_rows(80)
+        nodes = []
+        if self.current() is not None and self.current()["kind"] == "session":
+            d = self.current_detail()
+
+            def walk(ns):
+                for n in ns:
+                    if n.kind != "skill":
+                        nodes.append({"kind": "snode", "key": n.key,
+                                      "open": self.open.get(n.key, default_open(n))})
+                        walk(n.children)
+            walk((d.tree or resolve.session_tree(d)) if d is not None else [])
+        else:
+            nodes = [r for r in rows if r["kind"] in ("plugin", "group")]
+        expand = not all(self._is_open(r) for r in nodes)
+        sel = rows[self.right_sel] if 0 <= self.right_sel < len(rows) else None
+        for r in nodes:
+            self._set_open(r, expand)
+        # Keep the selected node, or the nearest node above it that is shown.
+        parents = {r.get("key"): r.get("parent") for r in rows if r.get("key")}
+        want = (sel.get("key") or sel.get("parent")) if sel else None
+        rows = self.right_rows(80)
+        keys = {r.get("key"): i for i, r in enumerate(rows) if r.get("key")}
+        while want and want not in keys:
+            want = parents.get(want)
+        self.right_sel = keys[want] if want else self._first_right(0)
 
     def _explain(self):
         row = self.selected_row()
@@ -1082,13 +1395,30 @@ class App:
                 name = row["skill"].name
             elif row["kind"] == "sskill":
                 name = row["name"]
+            elif row["kind"] == "snode" and row["node"].kind == "plugin" \
+                    and row["node"].src is not UNKNOWN:
+                name = row["key"][len("plugin:"):]
+            elif row["kind"] == "snode":
+                self.overlay = ("explain " + row["node"].title, node_lines(
+                    row["node"], self.home) + ["", CLOSE_TEXT])
+                return
         if name is None:
             self.status = "select a plugin or skill in the right pane to explain"
             return
         ex = self.loader.explain(name, d)
         lines = [ex.summary, ""]
+        status = ""
         if row["kind"] == "sskill" and row.get("reason"):
-            lines = ["Session: " + row["reason"], ""] + lines
+            status = "Session: " + row["reason"]
+        elif row["kind"] == "skill":
+            status = skill_status_text(row["skill"]).strip()
+        elif row["kind"] == "plugin":
+            st = row["state"]
+            status = resolve._plugin_summary(st, self._is_home(d))
+            status = "" if status == ex.summary else status
+        if status:
+            lines = [status, ""] + lines
+        lines = ["What it does: %s" % row_description(row), ""] + lines
         lines += layer_lines(ex.layers, lambda p: short_path(p, self.home))
         if it is not None:
             lines += ["", "directory: " + short_path(d, self.home)]
@@ -1122,47 +1452,39 @@ class App:
             return ""
         row = self.selected_row(width)
         if row is not None:
+            # What the row does, never its status: that is in the columns,
+            # and "e" explains it in full.
             if row["kind"] == "plugin":
-                st = row["state"]
-                text = resolve._plugin_summary(st, self._is_home(self.current_dir()))
-                desc = st.plugin.description
-                return text + (" " + desc if desc else "")
+                return plugin_text(row["state"].plugin)
             if row["kind"] == "skill":
                 s = row["skill"]
-                ov = " override: %s." % s.override if isinstance(s.override, str) else ""
-                if isinstance(s.override_ignored, str):
-                    ov = (" skillOverrides %r is set but has no effect on plugin skills."
-                          % s.override_ignored)
-                if s.off_by is UNKNOWN:
-                    ov += " Unknown: %s, so whether it loads here is unknown." % (
-                        resolve.BUNDLED_OFF_UNKNOWN)
-                elif getattr(s, "off_by", None):
-                    ov += (" Off: disableBundledSkills is true in %s (inferred from the "
-                           "Claude Code executable, not tested)." % resolve.LAYER_TEXT.get(
-                               s.off_by, s.off_by))
-                if getattr(s, "shadowed_by", None):
-                    ov += (" Shadowed: a %s of the same name takes precedence, so this "
-                           "one is not loaded." % resolve.shadow_text(s.shadowed_by))
-                if getattr(s, "seen_in", None):
-                    ov += (" The newest session in this directory did not load it; seen "
-                           "in %s." % resolve.seen_text(s.seen_in))
-                return "%s: %s%s Used %s." % (s.name, s.description or "(no description)",
-                                              ov, resolve._uses(s.usage))
+                return "%s: %s" % (s.short if ":" in s.name else s.name,
+                                   row_description(row))
             if row["kind"] == "sskill":
-                return "%s: %s" % (row["name"], row["reason"])
+                node = row["node"]
+                return "%s: %s" % (node.short if ":" in node.title and node.short
+                                   else node.title, node.description)
+            if row["kind"] == "snode":
+                node = row["node"]
+                if node.kind == "plugin":
+                    return "%s: %s" % (node.title, node.description)
+                if node.kind == "dir":
+                    return GROUP_TEXT.get(node.src, GROUP_TEXT[LAYER_SKILLS])
+                return SESSION_GROUP_TEXT.get(node.key, "")
             if row["kind"] == "group":
                 return GROUP_TEXT.get(row["key"][len("group:"):], GROUP_TEXT[LAYER_SKILLS])
         if it["kind"] == "session":
             s = it["session"]
             detail = self.current_detail()
             nc = not_compared_text(detail, s.version)
+            mcp = mcp_text(detail) if self.details is not None else "MCP: loading…"
             cur = resolve.version_behind(s.version)
             ver = unk(s.version, False) or resolve.version_text(s.version)
             if cur:
                 ver += "; " + resolve.VERSION_NOTE % cur
             return "%s (%s, %s). %s%s Version %s, tmux %s." % (
                 s.short_id, unk(s.kind, False) or s.kind, unk(s.state, False) or s.state,
-                nc + " " if nc else "", mcp_text(detail), ver,
+                nc + " " if nc else "", mcp, ver,
                 unk(s.tmux, False) or s.tmux)
         badge = next((x["text"].strip() for x in self.items[self.left_sel + 1:
                                                              self.left_sel + 2]
@@ -1211,8 +1533,12 @@ class App:
             return ""
         if it["kind"] == "session":
             d = self.current_detail()
-            return " " + session_summary(d, width - 1) if d is not None else " unknown"
+            if d is None:
+                return " loading…" if self.details is None else " unknown"
+            return " " + session_summary(d, width - 1)
         ov = self.loader.overview(it["project"].path)
+        if ov is None:
+            return " loading…"
         return " " + ov.summary.replace(" (home: project settings = user settings)", "")
 
     def _layout(self, height, width):
@@ -1222,6 +1548,7 @@ class App:
 
     def render(self, height, width):
         """Return exactly height strings, each at most width columns."""
+        self._sync()
         self.too_small = width < MIN_W or height < MIN_H
         if self.too_small:
             msg = ["cck: terminal too small", "need %dx%d, have %dx%d" % (
@@ -1233,6 +1560,10 @@ class App:
         session_view = it is not None and it["kind"] == "session"
         H, V = "─", "│"
         title = "┌ cck "
+        busy = getattr(self.loader, "busy", list)()
+        if busy:
+            spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+            title += "%s loading %s " % (spin, ", ".join(busy))
         out = [fit(title + H * (width - dwidth(title) - 1), width - 1) + "┐"]
 
         if self.overlay is not None:
@@ -1334,6 +1665,7 @@ class App:
 
 def _key_name(ch, curses):
     names = {curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_RESIZE: "resize",
+             curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
              curses.KEY_BACKSPACE: "backspace", curses.KEY_ENTER: "enter",
              curses.KEY_NPAGE: "pgdn", curses.KEY_PPAGE: "pgup",
              curses.KEY_HOME: "home", curses.KEY_END: "end"}
@@ -1343,11 +1675,20 @@ def _key_name(ch, curses):
             "\x7f": "backspace", "\x08": "backspace"}.get(ch, ch)
 
 
+def ascii_terminal():
+    """True when the locale's character set (what curses writes in, after
+    setlocale) is not UTF-8. Not getpreferredencoding(): in the C locale
+    Python's UTF-8 mode makes that say utf-8 while curses can only write
+    ASCII, which would turn every box and marker character into a blank."""
+    import locale
+    return "utf" not in (locale.nl_langinfo(locale.CODESET) or "").lower()
+
+
 def run(start_dir=None):
     import curses
     import locale
     locale.setlocale(locale.LC_ALL, "")
-    ascii_only = "utf" not in (locale.getpreferredencoding(False) or "").lower()
+    ascii_only = ascii_terminal()
 
     def main(scr):
         try:
@@ -1359,35 +1700,63 @@ def run(start_dir=None):
         except (AttributeError, curses.error):
             pass
         scr.keypad(True)
-        h, w = scr.getmaxyx()
-        _paint(scr, ["loading..."] + [""] * (h - 1), w, None, ascii_only, curses)
-        app = App(start_dir)
+        app = App(start_dir, loader)
+        painted = loaded = False
         while not app.done:
             h, w = scr.getmaxyx()
+            seen = app.loader.version
             try:
                 lines = app.render(h, w)
             except Exception as e:  # never leave the terminal broken
                 lines = [fit("render error: %s" % e, w), fit("q quit", w)]
                 lines += [""] * (h - len(lines))
             _paint(scr, lines, w, app.highlight(h, w), ascii_only, curses)
+            if not painted:
+                painted = True
+                timing("first paint")
+            # While anything loads, wake up every 100 ms to move the spinner
+            # and show what arrived; a job that ended during this render
+            # changed the version. Otherwise wait for a key.
+            loading = app.loader.busy() or app.loader.version != seen
+            scr.timeout(100 if loading else -1)
+            if not loading and not loaded:
+                loaded = True
+                timing("all loaded")
             try:
                 ch = scr.get_wch()
             except curses.error:
-                continue
+                continue   # timeout: repaint
             key = _key_name(ch, curses)
             if key == "resize":
                 continue
-            if app.overlay is None and (key in ("e", "r") or (
-                    key == "enter" and app.focus == "left")):
+            if app.overlay is None and key == "e":
                 _paint(scr, app.working(lines, w), w, None, ascii_only, curses)
             app.status = ""
-            app.handle_key(key)
+            try:
+                app.handle_key(key)
+            except Exception as e:   # like render: show it, q still quits
+                app.done = key == "q"
+                app.status = "error: %s" % e
 
+    loader = Loader(background=True)
+    code = 0
     try:
         curses.wrapper(main)
     except KeyboardInterrupt:
         pass
-    return 0
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    # Do not wait for loading threads (q while loading; a prefetch still
+    # running): interpreter exit would join the "plugin details" pool. The
+    # claude processes they started are stopped (nothing would enforce their
+    # timeouts any more), and cache files are written by rename, so none is
+    # left half-written. This runs after an error too.
+    sources.stop_running()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
 
 
 def _paint(scr, lines, width, hl, ascii_only, curses):

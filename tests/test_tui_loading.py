@@ -1,0 +1,255 @@
+"""Background loading of the TUI: the threaded Loader, placeholders while
+data loads and the tok column while "plugin details" runs."""
+
+import os
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from helpers import Base  # noqa: E402
+from cck import resolve, tui  # noqa: E402
+from cck import model as M  # noqa: E402
+
+
+W, H = 120, 30
+
+
+def wait_idle(loader, app=None, limit=20.0):
+    """Until nothing loads, rendering meanwhile (a render starts the jobs
+    the view needs, e.g. tokens once the plugins are in)."""
+    end = time.monotonic() + limit
+    while True:
+        seen = loader.version   # as tui.run: a job that ended meanwhile
+        if app is not None:     # may let the view start another one
+            app.render(H, W)
+        if not loader.busy() and loader.version == seen:
+            return
+        if time.monotonic() > end:
+            raise AssertionError("still loading: %s" % loader.busy())
+        time.sleep(0.01)
+
+
+def _started():
+    th = threading.Thread(target=lambda: None)
+    th.start()
+    return th
+
+
+class Gate:
+    """Wraps a function so that it blocks until open() is called."""
+
+    def __init__(self, fn):
+        self.fn, self.event, self.calls = fn, threading.Event(), 0
+
+    def __call__(self, *a, **k):
+        self.calls += 1
+        if not self.event.wait(20):
+            raise AssertionError("gate never opened")
+        return self.fn(*a, **k)
+
+    def open(self):
+        self.event.set()
+
+
+class BackgroundBase(Base):
+    """Loader(background=True) without the startup prefetch threads, so no
+    thread outlives the test."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("prefetch_list", "prefetch_bundled"):
+            p = mock.patch.object(resolve, name, lambda *a, **k: _started())
+            p.start()
+            self.addCleanup(p.stop)
+
+    def loader(self):
+        loader = tui.Loader(background=True)
+        self.addCleanup(wait_idle, loader)
+        return loader
+
+
+class LoaderThreadTest(BackgroundBase):
+    def test_one_call_per_key_from_many_threads(self):
+        loader = self.loader()
+        calls, gate = [], threading.Event()
+
+        def slow():
+            calls.append(1)
+            gate.wait(5)
+            return "value"
+        got = []
+        threads = [threading.Thread(target=lambda: got.append(loader._get(("x",), slow)))
+                   for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(got, [None] * 16)          # nothing ready yet, nobody waits
+        self.assertEqual(loader.busy(), [])        # "x" is not a LOADING kind
+        v = loader.version
+        gate.set()
+        wait_until = time.monotonic() + 5
+        while loader._get(("x",), slow) is None and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        self.assertEqual(loader._get(("x",), slow), "value")
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(loader.version, v)      # the UI repaints on this
+
+    def test_error_reaches_the_ui_thread(self):
+        loader = self.loader()
+
+        def boom():
+            raise RuntimeError("broken data")
+        try:
+            loader._get(("sessions",), boom)   # raises if the thread was quick
+        except RuntimeError:
+            pass
+        wait_idle(loader)
+        with self.assertRaisesRegex(RuntimeError, "broken data"):
+            loader._get(("sessions",), boom)
+
+    def test_failed_session_job_leaves_keys_working(self):
+        # A failing diffs (or list) job is shown, as unknown plus a status
+        # message, and q still quits; before, every key re-raised it.
+        for target in ("session_details", "session_list"):
+            with self.subTest(target), mock.patch.object(
+                    resolve, target, side_effect=RuntimeError("broken " + target)):
+                app = tui.App(self.home, self.loader())
+                wait_idle(app.loader, app)
+                text = "\n".join(app.render(H, W))
+                self.assertNotIn("render error", text)
+                self.assertIn("broken " + target, text)
+                app.handle_key("j")
+                app.handle_key("q")
+                self.assertTrue(app.done)
+
+    def test_reset_drops_old_jobs(self):
+        loader = self.loader()
+        gate = Gate(lambda: "old")
+        loader._get(("plugins", "/x"), gate)
+        self.assertEqual(loader.busy(), ["plugins"])
+        loader.reset()
+        self.assertEqual(loader.busy(), [])
+        gate.open()
+        loader._get(("plugins", "/x"), lambda: "new")
+        wait_idle(loader)
+        self.assertEqual(loader._get(("plugins", "/x"), lambda: "newer"), "new")
+
+
+class PlaceholderTest(BackgroundBase):
+    def test_frame_first_then_data(self):
+        gates = {name: Gate(getattr(resolve, name))
+                 for name in ("session_list", "session_details", "overview")}
+        for name, gate in gates.items():
+            p = mock.patch.object(resolve, name, gate)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(lambda: [g.open() for g in gates.values()])
+        loader = self.loader()
+        start = time.monotonic()
+        app = tui.App(self.home, loader)
+        lines = app.render(H, W)
+        self.assertLess(time.monotonic() - start, 1.0)
+        text = "\n".join(lines)
+        self.assertIn("loading sessions", lines[0])      # header with spinner
+        self.assertIn(lines[0][6], tui.SPINNER)
+        self.assertIn("loading plugins…", text)          # right pane
+        self.assertIn(" loading…", text)                 # summary line
+        self.assertIn("  loading…", text)                # left pane SESSIONS
+        self.assertNotIn("unknown", text.split("├")[0])  # no false "unknown"
+        # Keys work while loading, and q quits at once.
+        app.handle_key("j")
+        app.handle_key("q")
+        self.assertTrue(app.done)
+
+        gates["session_list"].open()
+        end = time.monotonic() + 5
+        while "sessions" in loader.busy() and time.monotonic() < end:
+            time.sleep(0.01)
+        text = "\n".join(app.render(H, W))
+        self.assertIn("pending …", text)                 # list shown, diffs pending
+        self.assertIn("loading diffs", app.render(H, W)[0])
+
+        gates["session_details"].open()
+        gates["overview"].open()
+        wait_idle(loader, app)
+        lines = app.render(H, W)
+        text = "\n".join(lines)
+        self.assertNotIn("loading", text)
+        self.assertNotIn("pending …", text)
+        self.assertIn("superpowers", text)
+        self.assertEqual(lines[0].count("─") + len("┌ cck ┐"), W)
+
+    def test_session_view_while_diffs_load(self):
+        gate = Gate(resolve.session_details)
+        p = mock.patch.object(resolve, "session_details", gate)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.open)
+        loader = self.loader()
+        app = tui.App(self.home, loader)
+        end = time.monotonic() + 5
+        while not any(it["kind"] == "session" for it in app.items) and \
+                time.monotonic() < end:
+            app.render(H, W)
+            time.sleep(0.01)
+        app.left_sel = next(i for i, it in enumerate(app.items) if it["kind"] == "session")
+        text = "\n".join(app.render(H, W))
+        self.assertIn("loading skills…", text)
+        self.assertIn("MCP: loading…", text)
+        gate.open()
+        wait_idle(loader, app)
+        self.assertNotIn("loading", "\n".join(app.render(H, W)))
+
+
+class PendingTokensTest(BackgroundBase):
+    def test_tokens_pending_never_zero(self):
+        self.assertEqual(tui.fmt_tokens(tui.PENDING), "…")
+        gate = Gate(resolve.prefetch_tokens)
+        p = mock.patch.object(resolve, "prefetch_tokens", gate)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.open)
+        loader = self.loader()
+        app = tui.App(self.home, loader)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and loader.busy() != ["tokens"]:
+            app.render(H, W)
+            time.sleep(0.01)
+        self.assertEqual(loader.busy(), ["tokens"])
+        ov = loader.overview(self.home)
+        rows = [r for r in app.right_rows(W) if r["kind"] == "plugin"]
+        pending = [r for r in rows if r["state"].tokens is tui.PENDING]
+        self.assertTrue(pending)
+        for r in pending:
+            self.assertIn("…", r["text"])
+            self.assertNotRegex(r["text"], r"\s0\s")
+        # Built-in plugins already have details (their skill lists).
+        builtin = [st for st in ov.states if st.plugin.builtin and st.plugin.installed]
+        self.assertTrue(builtin)
+        self.assertTrue(all(st.tokens is not tui.PENDING for st in builtin))
+        gate.open()
+        wait_idle(loader, app)
+        ov = loader.overview(self.home)
+        self.assertFalse([st for st in ov.states if st.tokens is tui.PENDING])
+        full = {st.plugin.id: st.tokens for st in resolve.overview(self.home).states}
+        self.assertEqual({st.plugin.id: st.tokens for st in ov.states}, full)
+
+    def test_cached_tokens_never_runs_claude(self):
+        n = len(self.fx.argv_calls())
+        st = resolve.plugin_states(self.home, with_tokens=False)
+        calls = len(self.fx.argv_calls())
+        for s in st:
+            known, tokens = resolve.cached_tokens(s)
+            if s.plugin.installed is not True:
+                self.assertEqual((known, tokens), (True, M.UNKNOWN))
+        self.assertEqual(len(self.fx.argv_calls()), calls)
+        self.assertGreater(calls, n)
+
+
+if __name__ == "__main__":
+    unittest.main()

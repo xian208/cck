@@ -38,10 +38,10 @@ from .model import (
     LAYER_PROJECT_COMMANDS, LAYER_PROJECT_SKILLS, LAYER_SKILLS, LAYER_USER,
     LAYER_USER_COMMANDS, MARK_GLOBAL, MARK_MISSING, MARK_OFF, MARK_OFF_HERE,
     MARK_PROJECT, MARK_READONLY, MARK_READONLY_OFF, NA, SETTINGS_LAYERS,
-    SKILL_OVERRIDE_HIDDEN, SYNCED_SCOPE, SYNCED_SKILL_PREFIX, UNKNOWN, Bundled,
+    SKILL_OVERRIDE_HIDDEN, SRC_ABBR, SYNCED_SCOPE, SYNCED_SKILL_PREFIX, UNKNOWN, Bundled,
     ExpectedSkills, Explanation, LayerReason, NotCompared, Overview, Plugin,
-    PluginState, SearchHit, Session, SessionDetail, Skill, SkillDiff, Usage,
-    to_jsonable,
+    PluginState, SearchHit, Session, SessionDetail, Skill, SkillDiff, TreeNode,
+    Usage, to_jsonable,
 )
 
 PLUGIN_OVERRIDE_NOTE = ("skillOverrides has no effect on plugin skills (observed with "
@@ -264,12 +264,56 @@ def _fill_descriptions(skills):
             s.description = found[s.name]
 
 
+# Where "claude plugin list" runs when its output cannot depend on the
+# directory asked about (_list_cwd).
+LIST_CWD = os.sep
+
+
+def _list_cwd(d, layers):
+    """Directory to run "claude plugin list" in for directory d. Its output
+    depends on the cwd only through project and local settings (enabled,
+    projectEnabled) and project- or local-scope installs. cck reads the
+    settings files itself and uses enabled only when no layer names the
+    plugin, where every directory without such a layer agrees, so one run
+    in LIST_CWD (no .claude of its own) serves them all. d itself is used
+    when one of its project or local settings files cannot be read or has a
+    value that is not a boolean (then enabled, run in d, still knows the
+    state) or when some install is not at user scope."""
+    if not os.path.isdir(d):
+        return LIST_CWD
+    maps = [getattr(layers.get(n), "enabled_plugins", None)
+            for n in (LAYER_PROJECT, LAYER_LOCAL)]
+    unreadable = any(m is UNKNOWN or (isinstance(m, dict) and any(
+        not isinstance(v, bool) for v in m.values())) for m in maps)
+    if unreadable or sources.scoped_installs() or \
+            os.path.lexists(os.path.join(LIST_CWD, ".claude")):
+        return d
+    return LIST_CWD
+
+
+def prefetch_list(details=False):
+    """Start "claude plugin list" in LIST_CWD in a daemon thread (about
+    0.6 s, most of it waiting on Claude Code itself), so later calls find
+    it memoized or wait for it instead of running it again. With details,
+    the thread then runs "plugin details" for every listed plugin, built-in
+    ones first (every directory needs their skill lists; the rest only give
+    the tok column). Returns the thread."""
+    def run():
+        plist = sources.plugin_list(LIST_CWD)
+        if details and plist is not UNKNOWN:
+            sources.prefetch_plugin_details(sorted(
+                (_details_args(p) for p in plist), key=lambda a: not a[2]))
+    th = threading.Thread(target=run, daemon=True, name="cck-list")
+    th.start()
+    return th
+
+
 def _states(project_dir, with_tokens=True):
     """Return (states, layers, home flag, plugin list ok) for a directory."""
     d = _norm(project_dir)
     home = _is_home(d)
     layers = sources.read_settings_layers(d)
-    plist = sources.plugin_list(cwd=d if os.path.isdir(d) else None)
+    plist = sources.plugin_list(cwd=_list_cwd(d, layers))
     all_use = sources.usage()
     use = all_use.get("plugins", UNKNOWN)
     skill_use = all_use.get("skills", UNKNOWN)
@@ -291,8 +335,7 @@ def _states(project_dir, with_tokens=True):
                         installed=False if plist is not UNKNOWN else UNKNOWN))
 
     sources.prefetch_plugin_details(
-        [(p.name, p.version if isinstance(p.version, str) else None, _is_builtin(p))
-         for p in plugins
+        [_details_args(p) for p in plugins
          if p.installed is True and (with_tokens or _is_builtin(p))])
     states, builtin_skills = [], []
     for p in plugins:
@@ -314,8 +357,7 @@ def _states(project_dir, with_tokens=True):
         _fill_description(p, mkts)
         det = UNKNOWN
         if p.installed is True and (with_tokens or _is_builtin(p)):
-            det = sources.plugin_details(p.name, p.version if isinstance(p.version, str)
-                                         else None, _is_builtin(p))
+            det = sources.plugin_details(*_details_args(p))
         if p.installed is True and _is_builtin(p):
             skills = _builtin_skills(p, det)
             if skills is not UNKNOWN:
@@ -341,6 +383,29 @@ def _states(project_dir, with_tokens=True):
 
 def plugin_states(project_dir, with_tokens=True):
     return _states(project_dir, with_tokens)[0]
+
+
+def _details_args(p):
+    return p.name, p.version if isinstance(p.version, str) else None, _is_builtin(p)
+
+
+def prefetch_tokens(states):
+    """Run "plugin details" for every installed plugin of states (the tok
+    column), concurrently; results land in the sources memo."""
+    sources.prefetch_plugin_details([_details_args(st.plugin) for st in states
+                                     if st.plugin.installed is True])
+
+
+def cached_tokens(st):
+    """(known, tokens) of a PluginState from the plugin details already
+    fetched or cached on disk; never runs claude. known is False while
+    "plugin details" has not run for an installed plugin."""
+    if st.plugin.installed is not True:
+        return True, UNKNOWN
+    found, det = sources._details_cached(*_details_args(st.plugin))
+    if not found:
+        return False, UNKNOWN
+    return True, UNKNOWN if det is UNKNOWN else det.always_on_tokens
 
 
 # ---------------------------------------------------------------- skill overrides
@@ -611,8 +676,8 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
     deferred = deferred or {}
     skipped = skipped if skipped is not None else []
 
-    def skip(name, why):
-        skipped.append(NotCompared(name, "loaded; %s, so it is not compared." % why))
+    def skip(name, why, status):
+        skipped.append(NotCompared(name, "loaded; %s, so it is not compared." % why, status))
 
     def unknown_text():
         return ", ".join(exp.unknown_plugins) or "none"
@@ -635,7 +700,7 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
         if name in loaded_set:
             continue
         if s.plugin_id in deferred:
-            skipped.append(NotCompared(name, deferred[s.plugin_id]))
+            skipped.append(NotCompared(name, deferred[s.plugin_id], ST_DEFERRED))
             continue
         if s.plugin_id:
             src = plugin_src.get(s.plugin_id, UNKNOWN)
@@ -644,7 +709,7 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
         else:
             src = s.source
             why = "available from %s but not loaded yet." % LAYER_TEXT.get(src, src)
-        out.append(SkillDiff(name, DIFF_ADD, src, VERDICT_ADD + why))
+        out.append(SkillDiff(name, DIFF_ADD, src, VERDICT_ADD + why, ST_NOT_YET))
     for name in loaded:
         if name in expected:
             continue
@@ -652,7 +717,7 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
             s = excluded[name]
             _, layer, _ = _effective_override(s, layers, home)
             out.append(SkillDiff(name, DIFF_REMOVE, layer, _hidden_reason(
-                s.override, layer, None, _override_note(s, layer))))
+                s.override, layer, None, _override_note(s, layer)), ST_OVERRIDE))
             continue
         prefix = name.split(":", 1)[0] if ":" in name else None
         if prefix is None:
@@ -660,51 +725,54 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
                 st = builtin_off[name]
                 out.append(SkillDiff(name, DIFF_REMOVE, LAYER_BUILTIN,
                                      VERDICT_REMOVE + "built-in plugin %s is off."
-                                     % st.plugin.id))
+                                     % st.plugin.id, ST_PLUGIN_OFF))
                 continue
             if name in bundled:
                 value, layer = _skill_override(name, layers, home)
                 if value is UNKNOWN:
-                    skip(name, "skillOverrides could not be read")
+                    skip(name, "skillOverrides could not be read", ST_OVERRIDE_UNK)
                     continue
                 if value in SKILL_OVERRIDE_HIDDEN:
                     out.append(SkillDiff(name, DIFF_REMOVE, layer, _hidden_reason(
                         value, layer, bundled_text(bundled[name]),
-                        "" if layer != LAYER_USER else USER_LAYER_NOTE)))
+                        "" if layer != LAYER_USER else USER_LAYER_NOTE), ST_OVERRIDE))
                     continue
                 off, olayer = _bundled_off(layers, home)
                 if off is True:
                     out.append(SkillDiff(name, DIFF_REMOVE, olayer, (
                         "%sdisableBundledSkills is true in %s (%s). %s" % (
                             VERDICT_REMOVE, LAYER_TEXT.get(olayer, "unknown layer"),
-                            bundled_text(bundled[name]), BUNDLED_OFF_NOTE))))
+                            bundled_text(bundled[name]), BUNDLED_OFF_NOTE)), ST_BUNDLED_OFF))
                 elif off is UNKNOWN:
                     # Not counted as matching: it may be off (model.py: an
                     # unknown is never replaced by a value).
-                    skip(name, BUNDLED_OFF_UNKNOWN)
+                    skip(name, BUNDLED_OFF_UNKNOWN, ST_BUNDLED_UNK)
                 continue
             if bare_unknown or name in unknown_names:
                 # May come from a source whose skills are unknown.
                 skip(name, "it may come from a source whose skill list is unknown (%s)"
-                     % unknown_text())
+                     % unknown_text(), ST_SOURCE_UNK)
                 continue
             out.append(SkillDiff(name, DIFF_UNEXPLAINED, UNKNOWN,
                                  VERDICT_UNEXPLAINED + "loaded, but no known source "
-                                 "provides it (possibly a skill bundled with Claude Code)."))
+                                 "provides it (possibly a skill bundled with Claude Code).",
+                                 ST_NO_SOURCE))
             continue
         st = by_name.get(prefix)
         if prefix in unknown_names:
             pid = st.plugin.id if st is not None else prefix
-            skip(name, "the skill list or state of plugin %s is unknown" % pid)
+            skip(name, "the skill list or state of plugin %s is unknown" % pid, ST_PLUGIN_UNK)
             continue
         if st is not None:
             if st.effective is False:
                 why = "plugin %s is off here (%s)." % (
                     st.plugin.id, "not installed" if st.plugin.installed is False
                     else LAYER_TEXT.get(st.src, "unknown layer"))
-                out.append(SkillDiff(name, DIFF_REMOVE, st.src, VERDICT_REMOVE + why))
+                out.append(SkillDiff(name, DIFF_REMOVE, st.src, VERDICT_REMOVE + why,
+                                     ST_UNINSTALLED if st.plugin.installed is False
+                                     else ST_PLUGIN_OFF))
             elif st.effective is UNKNOWN:
-                skip(name, "the state of plugin %s is unknown" % st.plugin.id)
+                skip(name, "the state of plugin %s is unknown" % st.plugin.id, ST_PLUGIN_UNK)
             else:
                 # Plugin on, but neither skills/ nor commands/*.md lists the
                 # name (plugin_skills reads both): it may be an agent or a
@@ -712,20 +780,56 @@ def _diffs(loaded, exp, states, layers, home, bundled=None, skipped=None, deferr
                 # started. Not a certain diff.
                 skip(name, "plugin %s lists no skill or command with this name (it may "
                      "be an agent or a nested command, or the plugin changed since the "
-                     "session started)" % st.plugin.id)
+                     "session started)" % st.plugin.id, ST_UNLISTED)
             continue
         if prefix == SYNCED_SKILL_PREFIX:
             out.append(SkillDiff(name, DIFF_REMOVE, LAYER_ACCOUNT,
-                                 VERDICT_REMOVE + "no longer in synced skills."))
+                                 VERDICT_REMOVE + "no longer in synced skills.", ST_UNSYNCED))
             continue
         if list_unknown:
-            skip(name, "claude plugin list failed, so plugin %r cannot be checked" % prefix)
+            skip(name, "claude plugin list failed, so plugin %r cannot be checked" % prefix,
+                 ST_LIST_UNK)
             continue
         out.append(SkillDiff(name, DIFF_UNEXPLAINED, UNKNOWN,
                              VERDICT_UNEXPLAINED + "loaded, but no known plugin %r "
-                             "provides it." % prefix))
+                             "provides it." % prefix, ST_NO_SOURCE))
     return out
 
+
+# Status column codes (at most 8 columns): the essence of a row's reason;
+# the src column names the layer and "e" shows the whole sentence.
+ST_NOT_YET = "not yet"        # + : on, but not loaded yet
+ST_OVERRIDE = "override"      # skillOverrides hides it (off / user-invocable-only)
+ST_PLUGIN_OFF = "plug off"    # - : its plugin is off here
+ST_UNINSTALLED = "uninst"     # - : its plugin is not installed
+ST_BUNDLED_OFF = "bndl off"   # - : disableBundledSkills is true
+ST_UNSYNCED = "unsynced"      # - : no longer in synced skills
+ST_NO_SOURCE = "no src"       # ? : no known source
+ST_DEFERRED = "kind/ver"      # n/c: this session's kind or version may not load it
+ST_OLD_CC = "old CC"          # n/c: the same, and the session runs an older Claude Code
+ST_OVERRIDE_UNK = "ovr unk"   # n/c: skillOverrides could not be read
+ST_BUNDLED_UNK = "bndl unk"   # n/c: disableBundledSkills unknown
+ST_SOURCE_UNK = "src unk"     # n/c: may come from a source whose skills are unknown
+ST_PLUGIN_UNK = "plug unk"    # n/c: its plugin's skills or state are unknown
+ST_UNLISTED = "unlisted"      # n/c: its plugin lists no skill of that name
+ST_LIST_UNK = "list unk"      # n/c: claude plugin list failed
+STATUS_TEXT = (
+    (ST_NOT_YET, "on, but not loaded yet (+)"),
+    (ST_OVERRIDE, "hidden by skillOverrides in the src layer"),
+    (ST_PLUGIN_OFF, "its plugin is off here (src decides)"),
+    (ST_UNINSTALLED, "its plugin is not installed"),
+    (ST_BUNDLED_OFF, "disableBundledSkills is true in the src layer"),
+    (ST_UNSYNCED, "no longer in account-synced skills"),
+    (ST_NO_SOURCE, "loaded, but no known source (?)"),
+    (ST_OLD_CC, "not loaded: this session's older Claude Code may not load it"),
+    (ST_DEFERRED, "not loaded: this session kind or version may not load it"),
+    (ST_OVERRIDE_UNK, "skillOverrides could not be read"),
+    (ST_BUNDLED_UNK, "disableBundledSkills is unknown"),
+    (ST_SOURCE_UNK, "may come from a source whose skills are unknown"),
+    (ST_PLUGIN_UNK, "its plugin's skills or state are unknown"),
+    (ST_UNLISTED, "its plugin lists no skill of this name"),
+    (ST_LIST_UNK, "claude plugin list failed"),
+)
 
 # Diff reasons start with the verdict so that a cut-off line still says it.
 VERDICT_ADD = "appears after reload: "
@@ -906,12 +1010,17 @@ def _finish(detail, ctx):
         detail.not_compared = []
         detail.diffs = _diffs(detail.loaded, exp, states, layers, home, detail.bundled,
                               detail.not_compared, _deferred_plugins(detail, ctx))
+        if version_behind(detail.session.version):
+            for x in detail.not_compared:
+                if x.status == ST_DEFERRED:
+                    x.status = ST_OLD_CC
     detail.session.pending = _count(detail.diffs)
     exp = detail.expected
     if exp is not UNKNOWN and PLUGIN_LIST_UNKNOWN in exp.unknown_plugins:
         # Without the plugin list no plugin diff can be computed: the count
         # would read "none" although differences are unknown.
         detail.session.pending = UNKNOWN
+    detail.tree = session_tree(detail, ctx)
     return detail
 
 
@@ -923,6 +1032,206 @@ def _session_diff(session, cache=None):
 
 def session_diff(session):
     return _session_diff(session)
+
+
+# ---------------------------------------------------------------- session tree
+
+NO_DESCRIPTION = "(no description)"
+ATTENTION = "NEEDS ATTENTION"
+DIFF_NOT_COMPARED = "n/c"
+DIFF_ORDER = (DIFF_ADD, DIFF_REMOVE, DIFF_UNEXPLAINED, DIFF_NOT_COMPARED)
+# "Your skills & commands" directories, in precedence order (see _shadow).
+DIR_LAYERS = (LAYER_SKILLS, LAYER_PROJECT_SKILLS, LAYER_USER_COMMANDS,
+              LAYER_PROJECT_COMMANDS)
+SYNCED_TEXT = "Account-synced skills (~/.claude/skills/synced); read-only in cck."
+
+
+def skill_description(listed=None, frontmatter=None, plugin=None, bundled=None):
+    """What a skill does, never its status: the first non-empty of the
+    session's skill_listing description (loaded skills), the SKILL.md or
+    command frontmatter, its plugin's description (plugin.json), the
+    description a recent skill_listing gives a bundled skill; else
+    NO_DESCRIPTION."""
+    for text in (listed, frontmatter):
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    desc = getattr(plugin, "description", "")
+    if isinstance(desc, str) and desc.strip():
+        return "plugin %s: %s" % (plugin.name, desc.strip())
+    if isinstance(bundled, str) and bundled.strip():
+        return bundled.strip()
+    return NO_DESCRIPTION
+
+
+def _dir_path(layer, cwd):
+    base = sources.home() if layer in (LAYER_SKILLS, LAYER_USER_COMMANDS) else cwd
+    sub = "skills" if layer in (LAYER_SKILLS, LAYER_PROJECT_SKILLS) else "commands"
+    return os.path.join(base or "?", ".claude", sub)
+
+
+def session_tree(detail, ctx=None):
+    """[TreeNode] for the session view, cck sessions and its JSON: every
+    loaded, expected or hidden name once, under the group that controls it.
+    ctx (from _expected) adds plugin marks, versions and override layers."""
+    states = ctx[1] if ctx else []
+    loaded, exp = detail.loaded, detail.expected
+    loaded_set = set(loaded) if loaded is not UNKNOWN else set()
+    listed = {}
+    if detail.session.transcript and loaded is not UNKNOWN:
+        listed = sources.listing_descriptions(detail.session.transcript)
+        listed = listed if isinstance(listed, dict) else {}
+    by_id = {st.plugin.id: st for st in states}
+    by_name = {st.plugin.name: st for st in states}
+    known = {}   # name -> Skill (frontmatter, plugin id, source)
+    for st in states:
+        for sk in ([] if st.skills is UNKNOWN else st.skills):
+            known.setdefault(sk.name, sk)
+    expected = {s.name: s for s in exp.skills} if exp is not UNKNOWN else {}
+    hidden = {s.name: s for s in exp.excluded} if exp is not UNKNOWN else {}
+    known.update(hidden)
+    known.update(expected)
+    diffs = {d.name: d for d in detail.diffs} if detail.diffs is not UNKNOWN else {}
+    skipped = {x.name: x for x in detail.not_compared or []}
+    bundled = detail.bundled or {}
+
+    names = list(loaded) if loaded is not UNKNOWN else []
+    names += [n for n in list(expected) + list(hidden) if n not in loaded_set]
+    leaves, seen = [], set()
+    for n in names:
+        if n in seen:
+            continue
+        seen.add(n)
+        leaves.append(_leaf(n, detail, ctx, known.get(n), expected, hidden, diffs,
+                            skipped, listed, by_id))
+
+    plugins, dirs, bndl, other = {}, {}, [], []
+    for leaf in leaves:
+        n, sk = leaf.title, known.get(leaf.title)
+        prefix = n.split(":", 1)[0] if ":" in n else None
+        if n in bundled:
+            bndl.append(leaf)
+        elif sk is not None and sk.plugin_id:
+            plugins.setdefault(sk.plugin_id, []).append(leaf)
+        elif sk is not None and sk.source in DIR_LAYERS:
+            dirs.setdefault(sk.source, []).append(leaf)
+        elif (sk is not None and sk.source == LAYER_ACCOUNT) or prefix == SYNCED_SKILL_PREFIX:
+            plugins.setdefault(SYNCED_SKILL_PREFIX, []).append(leaf)
+        elif prefix in by_name:
+            plugins.setdefault(by_name[prefix].plugin.id, []).append(leaf)
+        else:
+            other.append(leaf)
+        if prefix:
+            leaf.short = n.split(":", 1)[1]   # shown under its plugin
+
+    tree = []
+    attention = [x for x in leaves if x.diff]
+    if attention:
+        tree.append(_container("group:attention", "group", "%s (%d)" % (
+            ATTENTION, len(attention)), attention))
+    ver = detail.session.version   # the session's own, even if another exe was searched
+    if not isinstance(ver, str):
+        ver = next((b.version for b in bundled.values() if isinstance(b.version, str)), None)
+    ver = ver if isinstance(ver, str) else "(version unknown)"
+    tree.append(_container("group:bundled", "group", "Bundled with Claude Code " + ver,
+                           bndl, short="Bundled (CC %s)" % ver, src=LAYER_BUNDLED))
+    if plugins:
+        nodes = [_plugin_node(pid, kids, by_id.get(pid)) for pid, kids in plugins.items()]
+        nodes.sort(key=lambda x: x.title.lower())
+        tree.append(_container("group:plugins", "group", "Plugins", nodes))
+    if dirs:
+        nodes = [_container("dir:" + layer, "dir", _dir_path(layer, detail.session.cwd),
+                            dirs[layer], src=layer) for layer in DIR_LAYERS if layer in dirs]
+        tree.append(_container("group:yours", "group", "Your skills & commands", nodes,
+                               short="Your skills & cmds"))
+    if other:
+        tree.append(_container("group:other", "group", "Other (no known home)", other))
+    return tree
+
+
+def _container(key, kind, title, children, short="", src=None, **kw):
+    """A group, plugin or directory node; skills that need attention come
+    first, in DIFF_ORDER, then the rest by name."""
+    if children and children[0].kind == "skill":
+        children = sorted(children, key=lambda x: (
+            DIFF_ORDER.index(x.diff) if x.diff else len(DIFF_ORDER), x.title))
+    leaves = _leaves(children)
+    return TreeNode(key=key, kind=kind, title=title, short=short, src=src,
+                    children=children, loaded=sum(x.act == "yes" for x in leaves),
+                    expected=sum(x.exp != "no" for x in leaves), **kw)
+
+
+def _leaves(nodes):
+    out = []
+    for x in nodes:
+        out += [x] if x.kind == "skill" else _leaves(x.children)
+    return out
+
+
+def _plugin_node(pid, children, st):
+    if pid == SYNCED_SKILL_PREFIX and st is None:
+        return _container("plugin:" + pid, "plugin", pid, children, src=LAYER_ACCOUNT,
+                          mark=MARK_READONLY, description=SYNCED_TEXT)
+    if st is None:
+        return _container("plugin:" + pid, "plugin", _split_id(pid)[0], children,
+                          src=UNKNOWN, mark=UNKNOWN, version=UNKNOWN,
+                          description=NO_DESCRIPTION)
+    p = st.plugin
+    return _container("plugin:" + pid, "plugin", p.name, children, src=st.src,
+                      mark=st.mark, version=p.version,
+                      description=skill_description(plugin=p).replace(
+                          "plugin %s: " % p.name, "", 1))
+
+
+def _leaf(n, detail, ctx, sk, expected, hidden, diffs, skipped, listed, by_id):
+    """The skill node of name n: d / act / exp / src / status and reason
+    (as the diff gave them), and what it does."""
+    loaded = detail.loaded
+    act = "yes" if loaded is not UNKNOWN and n in loaded else (
+        "unk" if loaded is UNKNOWN else "no")
+    st = by_id.get(sk.plugin_id) if sk is not None and sk.plugin_id else None
+    desc = skill_description(listed.get(n) if act == "yes" else None,
+                             getattr(sk, "description", None),
+                             st.plugin if st is not None else None)
+    node = TreeNode(key="skill:" + n, kind="skill", title=n, act=act, description=desc)
+    origin = None
+    if n in expected:
+        s = expected[n]
+        if s.plugin_id:
+            node.src = s.source if s.source in SRC_ABBR else UNKNOWN
+            origin = "from plugin %s" % s.plugin_id
+        else:
+            node.src = s.source
+            origin = "from %s" % LAYER_TEXT.get(s.source, s.source)
+    elif n in (detail.bundled or {}):
+        node.src = LAYER_BUNDLED
+        origin = bundled_text(detail.bundled[n])
+    d, x = diffs.get(n), skipped.get(n)
+    if d is not None:
+        node.diff, node.src, node.reason, node.status = d.kind, d.src, d.reason, d.status
+        node.exp = "yes" if d.kind == DIFF_ADD else "no"
+    elif x is not None:
+        node.diff, node.exp, node.reason, node.status = DIFF_NOT_COMPARED, "unk", \
+            x.reason, x.status
+        if origin is None:
+            node.src = UNKNOWN
+    elif n in hidden and act != "yes":
+        s = hidden[n]
+        layer = _effective_override(s, ctx[2], ctx[3])[1] if ctx else UNKNOWN
+        node.exp, node.src, node.status = "no", layer, ST_OVERRIDE
+        node.reason = "not loaded: skillOverrides is %r in %s." % (
+            s.override, LAYER_TEXT.get(layer, "unknown layer"))
+    elif origin is not None:
+        node.exp = "yes"
+        if n in expected:
+            node.reason = ("expected (%s); loaded state unknown" % origin if act == "unk"
+                           else "expected (%s) and loaded" % origin)
+        else:
+            node.reason = "loaded; %s" % origin
+    else:
+        node.exp, node.src = "unk", UNKNOWN
+        node.reason = ("loaded; expected skills unknown" if detail.expected is UNKNOWN
+                       else "loaded; not compared.")
+    return node
 
 
 def _get(d, key, default):
@@ -956,14 +1265,14 @@ def version_text(version):
     return "%s (current %s)" % (v, cur) if cur else v
 
 
-def session_details():
-    """SessionDetail for every session from claude agents --json, enriched
-    by sessions/<pid>.json. Returns UNKNOWN if the agents list cannot be read."""
+def session_list():
+    """Session for every entry of claude agents --json, enriched by
+    sessions/<pid>.json (about 0.05 s; no diff yet: pending is UNKNOWN).
+    Returns UNKNOWN if the agents list cannot be read."""
     raw = sources.agents()
     if raw is UNKNOWN or not isinstance(raw, list):
         return UNKNOWN
     files = sources.session_files()
-    cache = {}
     out = []
     for a in raw:
         if not isinstance(a, dict):
@@ -988,7 +1297,22 @@ def session_details():
         s.transcript = sources.transcript_path(cwd, sid) if cwd and sid else None
         if s.version is UNKNOWN and s.transcript:
             s.version = sources.transcript_version(s.transcript)
-        out.append(_prepare(s, cache))
+        out.append(s)
+    return out
+
+
+def session_details(sessions=None):
+    """SessionDetail for every session of session_list() (or the given
+    list, whose pending counts are filled in). Returns UNKNOWN if the agents
+    list cannot be read."""
+    listing = prefetch_list()   # overlaps agents and the transcript reads below
+    if sessions is None:
+        sessions = session_list()
+    if sessions is UNKNOWN:
+        listing.join()   # leave nothing running behind the caller
+        return UNKNOWN
+    cache = {}
+    out = [_prepare(s, cache) for s in sessions]
     # Search each executable once with every (name, description) pair of
     # all sessions: two sessions may give one name different descriptions.
     reqs = [_bundled_request(d, ctx) for d, ctx in out]
@@ -1001,6 +1325,7 @@ def session_details():
     for (d, ctx), r in zip(out, reqs):
         _attribute(d, r)
         _finish(d, ctx)
+    listing.join()
     return [d for d, _ in out]
 
 
@@ -1871,8 +2196,11 @@ def project_badge(project_dir):
     return " ".join(parts)
 
 
-def overview(dir):
+def overview(dir, with_tokens=True):
+    """Overview of a directory. Without tokens, no "plugin details" call
+    runs except for built-in plugins (their skill lists); the TUI fills the
+    tok column later from cached_tokens."""
     d = _norm(dir)
-    states, _, home, list_ok = _states(d, with_tokens=True)
+    states, _, home, list_ok = _states(d, with_tokens=with_tokens)
     return Overview(dir=d, is_home=home, states=states,
                     summary=_summary(states, home, list_ok), plugin_list_ok=list_ok)

@@ -38,8 +38,15 @@ run_claude(args: list[str], cwd: str | None = None, timeout: float | None = None
     # anything) if args is not one of ALLOWED_CLAUDE_COMMANDS shapes.
     # claude runs in its own session; on a timeout its whole process group
     # is killed (SIGKILL), so nothing it started is left running.
+stop_running() -> None
+    # SIGTERM the process group of every claude command still running
+    # (the TUI calls it when it quits without waiting for its threads).
 plugin_list(cwd: str | None = None) -> list[Plugin] | UNKNOWN
-    # parses "claude plugin list --json"
+    # parses "claude plugin list --json"; run once per cwd per run (until
+    # reset_memo); concurrent callers wait for the call in progress.
+scoped_installs() -> bool
+    # True if installed_plugins.json has a non-user-scope record or cannot
+    # be read (then plugin list runs in each directory, see resolve).
 plugin_manifest(install_path: str) -> (str, list[str])
     # (description, MCP server names) from .claude-plugin/plugin.json and
     # .mcp.json under install_path; "" / [] when absent or unreadable.
@@ -162,13 +169,27 @@ plugin_states(project_dir: str, with_tokens: bool = True) -> list[PluginState]
     # home MARK_PROJECT and MARK_OFF_HERE are not possible. with_tokens=False
     # skips "claude plugin details" for marketplace plugins (tokens UNKNOWN).
 expected_skills(cwd: str) -> ExpectedSkills
-session_details() -> list[SessionDetail] | UNKNOWN
-    # Entry point used by cli and tui: one SessionDetail per session from
-    # claude agents --json, enriched by session_files(), with loaded and
+session_list() -> list[Session] | UNKNOWN
+    # The sessions of claude agents --json enriched by session_files(),
+    # without diffs (pending UNKNOWN); fast, the TUI shows it first.
+session_details(sessions: list[Session] | None = None) -> list[SessionDetail] | UNKNOWN
+    # Entry point used by cli and tui: one SessionDetail per session of
+    # session_list() (or the given list), with loaded and
     # expected skills, diffs, not_compared and Session.pending filled.
     # Expected skills of account-synced / built-in plugins that a session's
     # last full skill_listing does not load (see _deferred_plugins) go to
-    # not_compared, not to the pending "+" count.
+    # not_compared, not to the pending "+" count. Each detail's tree is
+    # session_tree(detail, ctx).
+session_tree(detail: SessionDetail, ctx=None) -> list[TreeNode]
+    # NEEDS ATTENTION (only when some leaf has a diff or n/c), "Bundled with
+    # Claude Code <ver>", Plugins (one node per plugin; account-synced
+    # skills under "anthropic-skills"), "Your skills & commands" (one node
+    # per directory), Other (loaded names with no known home). Leaves carry
+    # d / act / exp / src / status, the full reason and skill_description().
+skill_description(listed=None, frontmatter=None, plugin=None, bundled=None) -> str
+    # the first non-empty of: the session's skill_listing description, the
+    # SKILL.md / command frontmatter, "plugin <name>: <plugin.json
+    # description>", the bundled listing description; else NO_DESCRIPTION.
 sessions() -> list[Session] | UNKNOWN
     # Convenience wrapper: the sessions of session_details().
 session_diff(session: Session) -> SessionDetail
@@ -197,6 +218,10 @@ extra_skill_groups(states=None, project_dir=None)
     # seen_in when that directory's newest transcript did not load them.
     # Skills shadowed by an earlier one of the same bare name (personal over
     # project, skill over command) get shadowed_by.
+prefetch_list(details: bool = False) -> threading.Thread
+    # starts "claude plugin list" in LIST_CWD in a daemon thread (session_details
+    # and the TUI), so it overlaps agents and transcript reads; with details
+    # (TUI) then "plugin details" of every listed plugin, built-in ones first.
 prefetch_bundled() -> threading.Thread
     # starts the bundled-skill check in a daemon thread so the executable
     # search overlaps "claude plugin list"; join it before extra_skill_groups.
@@ -216,7 +241,14 @@ version_text(version) -> str
     # "2.1.317 (current 2.1.339)" when behind, else the version.
 shadow_text(src) -> str; seen_text(seen_in) -> str
     # "user skill", "project command", ...; "2.1.317, ~/dir".
-overview(dir: str) -> Overview
+overview(dir: str, with_tokens: bool = True) -> Overview
+    # "claude plugin list" runs once in LIST_CWD ("/") for every directory,
+    # except in a directory whose project or local settings cannot be read
+    # or when some install is not at user scope (resolve._list_cwd).
+prefetch_tokens(states) -> None
+    # "plugin details" for every installed plugin of states, concurrently.
+cached_tokens(state: PluginState) -> (bool, int | NA | UNKNOWN)
+    # (known, tokens) from fetched or disk-cached details; never runs claude.
 to_json(obj) -> object                # same as model.to_jsonable
 
 cck/cli.py  -- main(argv: list[str] | None = None) -> int
@@ -357,7 +389,10 @@ class Plugin:
     version: Any = UNKNOWN         # str | UNKNOWN (builtin reports "unknown")
     scope: Any = UNKNOWN           # "user" | "project" | "local" | "synced" | UNKNOWN
     install_path: Optional[str] = None
-    enabled: Any = UNKNOWN         # bool from plugin list | UNKNOWN
+    enabled: Any = UNKNOWN         # bool from plugin list | UNKNOWN; the list runs in
+                                   # resolve.LIST_CWD ("/") for most directories, so
+                                   # this is the value there; the directory's state is
+                                   # PluginState.effective
     installed: Any = True          # bool | UNKNOWN: False if only seen in
                                    # enabledPlugins; UNKNOWN if plugin list failed
     builtin: bool = False
@@ -485,6 +520,7 @@ class SkillDiff:
     kind: str                      # DIFF_ADD / DIFF_REMOVE / DIFF_UNEXPLAINED
     src: Any = UNKNOWN             # LAYER_* | UNKNOWN
     reason: str = ""               # English sentence
+    status: str = ""               # short code for the status column (resolve.STATUS_TEXT)
 
 
 @dataclass
@@ -494,6 +530,7 @@ class NotCompared:
     that this session may never load."""
     name: str
     reason: str = ""               # English sentence
+    status: str = ""               # short code for the status column (resolve.STATUS_TEXT)
 
 
 @dataclass
@@ -524,6 +561,32 @@ class SessionDetail:
     mcp: Any = UNKNOWN             # McpStatus | UNKNOWN
     bundled: dict = field(default_factory=dict)      # name -> Bundled
     not_compared: list = field(default_factory=list)  # list[NotCompared]
+    tree: list = field(default_factory=list)  # list[TreeNode] (resolve.session_tree)
+
+
+@dataclass
+class TreeNode:
+    """A node of the session tree: a group, a plugin, a skill directory or
+    a skill (leaf). The NEEDS ATTENTION group holds the same leaf objects
+    as the groups below it."""
+    key: str                       # unique in a tree: "group:<name>", "plugin:<id>",
+                                   # "dir:<layer>", "skill:<name>"
+    kind: str                      # "group" | "plugin" | "dir" | "skill"
+    title: str                     # group title, plugin name, directory path or
+                                   # full skill name
+    short: str = ""                # shorter title for narrow panes (or "")
+    src: Any = None                # LAYER_* | UNKNOWN | None
+    children: list = field(default_factory=list)   # list[TreeNode]
+    loaded: int = 0                # leaves below with act "yes"
+    expected: int = 0              # leaves below with exp "yes" or "unk" (n/c)
+    mark: Any = None               # plugin: MARK_* | UNKNOWN | None
+    version: Any = None            # plugin: installed version | UNKNOWN | None
+    diff: str = ""                 # skill: "+", "-", "?", "n/c" or ""
+    act: str = ""                  # skill: loaded now: "yes" | "no" | "unk"
+    exp: str = ""                  # skill: expected from settings: "yes" | "no" | "unk"
+    status: str = ""               # skill: short code (resolve.STATUS_TEXT) or ""
+    reason: str = ""               # skill: English sentence (explain overlay)
+    description: str = ""          # what it does (resolve.skill_description)
 
 
 @dataclass

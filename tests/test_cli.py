@@ -1,24 +1,20 @@
-"""cck.cli subcommands on the fixture tree: exit codes and JSON shape."""
+"""cck.cli subcommands: exit codes, JSON shape, text layout and cleaning,
+--dir handling and the bin/cck script."""
 
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from cck import cli  # noqa: E402
-
-
-def run(argv):
-    out = io.StringIO()
-    code = cli.main(argv, out=out)
-    return code, out.getvalue()
+from helpers import ROOT, Base, run, run_json  # noqa: E402
+from cck import cli, tui  # noqa: E402
+from cck import model as M  # noqa: E402
 
 
 class CliTest(unittest.TestCase):
@@ -77,9 +73,9 @@ class CliTest(unittest.TestCase):
         self.assertEqual(set(ss), {F.SID_HOME, F.SID_BG})
         for x in ss.values():
             self.assertEqual(set(x), {"session", "loaded", "expected", "diffs", "mcp", "bundled",
-                                      "not_compared"})
+                                      "not_compared", "tree"})
             for diff in x["diffs"]:
-                self.assertEqual(set(diff), {"name", "kind", "src", "reason"})
+                self.assertEqual(set(diff), {"name", "kind", "src", "reason", "status"})
                 self.assertIn(diff["kind"], ("+", "-", "?"))
         self.assertEqual(ss[F.SID_BG]["session"]["kind"], "background")
         self.assertEqual(ss[F.SID_HOME]["loaded"], F.LOADED[F.SID_HOME])
@@ -158,6 +154,197 @@ class CliTest(unittest.TestCase):
                            text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs a terminal", r.stderr)
+
+
+# --dir before the subcommand is used
+class DirBeforeSubcommandTest(Base):
+    def test_dir_before_and_after(self):
+        _, text = run(["--dir", self.server, "overview", "--json"])
+        self.assertEqual(json.loads(text)["dir"], self.server)
+        _, text = run(["--dir", self.home, "overview", "--dir", self.server, "--json"])
+        self.assertEqual(json.loads(text)["dir"], self.server)
+        _, text = run(["--dir", self.server, "explain", "frontend-design", "--json"])
+        self.assertEqual(json.loads(text)["decided_by"], "local")
+        _, text = run(["--dir", self.server, "search", "pyright", "--json"])
+        self.assertEqual(json.loads(text)["dir"], self.server)
+
+
+# overview text and JSON include the skill groups
+class OverviewGroupsTest(Base):
+    def test_text_and_json(self):
+        _, text = run(["overview", "--dir", self.server])
+        self.assertIn("user skills (1): vercel-react-best-practices", text)
+        self.assertIn("simplify (off)", text)
+        self.assertIn("anthropic-skills:pdf (name-only)", text)
+        _, text = run(["overview", "--dir", self.server, "--json"])
+        groups = json.loads(text)["skill_groups"]
+        self.assertEqual(set(groups), {"user", "project", "user_commands",
+                                       "project_commands", "account", "bundled"})
+        self.assertEqual({s["name"]: s["override"] for s in groups["bundled"]},
+                         {"simplify": "off"})
+
+
+# explain layer table has headings and marks the decider
+class ExplainTableTest(Base):
+    def test_cli_headings_and_decider(self):
+        _, text = run(["explain", "learning-kit:hint-ladder", "--dir", self.server])
+        self.assertIn("enabledPlugins[learning-kit@synced]:", text)
+        self.assertIn("skillOverrides[learning-kit:hint-ladder or hint-ladder]:", text)
+        self.assertIn("enabledPlugins not set", text)
+        self.assertNotIn("not set not set", text)
+        _, text = run(["explain", "frontend-design", "--dir", self.server])
+        local = [ln for ln in text.splitlines() if ln.strip().startswith("> local")][0]
+        self.assertTrue(local.startswith("  > local"), local)
+        self.assertEqual(len([ln for ln in text.splitlines()
+                              if ln.lstrip().startswith("> ")]), 1)
+        self.assertIn(tui.DECIDES_NOTE, text)
+        _, text = run(["explain", "simplify", "--dir", self.server])
+        self.assertTrue(any(ln.startswith("  > project") for ln in text.splitlines()), text)
+
+    def test_tui_overlay_headings(self):
+        app = tui.App(self.server)
+        app.focus = "right"
+        rows = app.right_rows(80)
+        app.right_sel = [i for i, r in enumerate(rows) if r["kind"] == "plugin"
+                         and r["state"].plugin.id == F.FRONTEND][0]
+        app.handle_key("e")
+        lines = app.overlay[1]
+        self.assertIn("enabledPlugins[%s]:" % F.FRONTEND, lines)
+        self.assertTrue(any(ln.startswith("> local") for ln in lines))
+
+
+# CLI text output and verdict-first reasons
+class CliTextTest(Base):
+    def test_sessions_header_and_grouped_pending(self):
+        _, text = run(["sessions"])
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("id "), lines[0])
+        for col in ("name", "kind", "state", "version", "tmux", "cwd", "pending"):
+            self.assertIn(col, lines[0])
+        self.assertEqual(lines[-2:], [tui.LEGEND_SESSION, tui.LEGEND_SRC])
+        reasons = [ln.strip() for i, ln in enumerate(lines) if ln.startswith("        ")
+                   and not lines[i - 1].startswith("    not compared:")]
+        self.assertTrue(reasons)
+        self.assertEqual(len(reasons), len(set(reasons)))   # no repeated reason
+        for r in reasons:
+            self.assertTrue(r.startswith(("appears after reload:", "disappears after reload:",
+                                          "no known source:")), r)
+        skipped = [lines[i + 1].strip() for i, ln in enumerate(lines)
+                   if ln.startswith("    not compared:")]
+        for r in skipped:
+            self.assertTrue(r.startswith("loaded; ") and r.endswith("not compared."), r)
+
+    def test_grouping(self):
+        diffs = [M.SkillDiff("p:a", "+", "user", "same"), M.SkillDiff("p:b", "+", "user", "same"),
+                 M.SkillDiff("q", "-", "local", "other")]
+        self.assertEqual(cli.pending_lines(diffs), [
+            "    + 2 skills: p:a, p:b  [user]", "        same",
+            "    - q  [locl]", "        other"])
+
+    def test_reasons_start_with_verdict(self):
+        d = self.detail(F.SID_HOME)
+        for x in d.diffs:
+            want = {"+": "appears after reload: ", "-": "disappears after reload: ",
+                    "?": "no known source: "}[x.kind]
+            self.assertTrue(x.reason.startswith(want), x.reason)
+
+
+# sessions columns line up (cwd last)
+class SessionsAlignTest(Base):
+    def test_pending_column_aligned(self):
+        _, text = run(["sessions"])
+        lines = text.splitlines()
+        col = lines[0].index("pending")
+        self.assertTrue(lines[0].rstrip().endswith("cwd"))
+        rows = [ln for ln in lines[1:] if ln and not ln.startswith(" ") and "pending" in ln]
+        self.assertEqual(len(rows), 2)
+        for ln in rows:
+            self.assertEqual(ln.index("pending"), col, ln)
+
+
+class SessionColumnsTest(Base):
+    """Version and tmux are visible in the session list."""
+
+    def test_sessions_text_has_tmux(self):
+        _, text = run(["sessions"])
+        line = [ln for ln in text.splitlines() if ln.startswith(F.SID_HOME[:8])][0]
+        self.assertIn("0:@0.%0", line)
+        self.assertIn("tmux", text.splitlines()[0])   # header row names the columns
+        self.assertIn(F.CC_VERSION, line)
+
+    def test_tui_session_title_has_version_and_tmux(self):
+        app = tui.App(self.home)
+        i = [k for k, it in enumerate(app.items) if it["kind"] == "session"
+             and it["session"].session_id == F.SID_HOME][0]
+        app.left_sel = i
+        screen = "\n".join(app.render(30, 100))
+        self.assertIn("v" + F.CC_VERSION, screen)
+        self.assertIn("tmux 0:@0.%0", screen)
+
+
+# expected plugin skills carry the plugin's deciding layer
+class ExpectedSourceTest(Base):
+    def test_json_sources(self):
+        _, text = run(["sessions", "--json"])
+        data = json.loads(text)
+        srcs = {}
+        for d in data["sessions"]:
+            for s in d["expected"]["skills"]:
+                srcs[s["name"]] = s["source"]
+        self.assertEqual(srcs["superpowers:brainstorming"], "user")
+        self.assertEqual(srcs["learning-kit:hint-ladder"], "account")
+        self.assertNotIn("unknown", srcs.values())
+
+
+class CliTreeTest(Base):
+    def test_indentation(self):
+        lines = run(["sessions"])[1].splitlines()
+        i = next(k for k, ln in enumerate(lines) if ln.startswith(F.SID_HOME[:8]))
+        block = lines[i + 1:]
+        self.assertEqual(block[0], "  NEEDS ATTENTION (4)")
+        self.assertIn("  Plugins  5/7 loaded  +2", block)
+        self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1", block)
+        self.assertIn("  Your skills & commands  1/1 loaded", block)
+        self.assertIn("    ~/.claude/skills  1/1 loaded  [skls]", block)
+
+
+# CLI text output passes third-party fields through clean()
+EVIL = "evil\x1b]0;PWNED\x07\x1b[2J\x9b31m‮"
+BAD = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‮]")
+
+
+class CliCleanTest(Base):
+    def setUp(self):
+        super().setUp()
+        md = os.path.join(self.fx.path(".claude", "plugins", "cache", F.MKT),
+                          "frontend-design", "1.1.1", "skills", "frontend-design", "SKILL.md")
+        with open(md, "w", encoding="utf-8") as f:
+            f.write("---\nname: %s\ndescription: x\x1b[31mred\x85\n---\n" % EVIL)
+        self.changed()
+
+    def test_no_control_characters(self):
+        seen = False
+        for argv in (["search", "evil", "--dir", self.server],
+                     ["sessions"],
+                     ["overview", "--dir", self.server],
+                     ["overview", "--dir", self.home],
+                     ["explain", "frontend-design", "--dir", self.server],
+                     ["explain", "frontend-design:" + EVIL, "--dir", self.server]):
+            text = run(argv)[1]
+            self.assertFalse(BAD.search(text), (argv, BAD.findall(text)))
+            seen = seen or "evil" in text
+        self.assertTrue(seen)   # the planted name did reach the output
+
+    def test_writer_keeps_tabs_and_newlines(self):
+        out = io.StringIO()
+        w = cli.CleanWriter(out)
+        w.write("a\tb\nc\x1bd\x9b\n")
+        self.assertEqual(out.getvalue(), "a\tb\nc d \n")
+
+    def test_json_not_cleaned(self):
+        data = run_json(["search", "evil", "--dir", self.server, "--json"])
+        names = [s["name"] for h in data["hits"] for s in h["skills"]]
+        self.assertIn("frontend-design:" + EVIL, names)   # data kept exact
 
 
 if __name__ == "__main__":

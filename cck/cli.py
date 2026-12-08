@@ -123,15 +123,54 @@ def cmd_sessions(args, out):
             tui.fmt_state(s.state), ver,
             tui.unk(s.tmux) or str(s.tmux), tui.fmt_pending(s.pending),
             tui.short_path(s.cwd, home)))
-        if d.diffs is not UNKNOWN:
-            for line in pending_lines(d.diffs):
-                out.write(line + "\n")
-        for line in not_compared_lines(d.not_compared):
+        for line in tree_lines(d, home, _width()):
             out.write(line + "\n")
     if behind:
         out.write("\nOlder sessions: " + resolve.VERSION_NOTE % behind + ".\n")
     out.write("\n%s\n%s\n" % (tui.LEGEND_SESSION, tui.LEGEND_SRC))
     return 0
+
+
+def tree_lines(detail, home, width):
+    """The session tree of the interactive UI, as text: groups (2 spaces),
+    then plugins and directories (4 spaces) with loaded / expected counts
+    and what needs attention below them; NEEDS ATTENTION lists the diffs
+    and not-compared names grouped by reason (reason at 8 spaces). Skills
+    under a plugin or directory are left out (closed, as in the UI); the
+    bundled group lists its names."""
+    lines = []
+    for node in detail.tree:
+        if node.key == "group:attention":
+            lines.append("  " + node.title)
+            if detail.diffs is not UNKNOWN:
+                lines += pending_lines(detail.diffs)
+            lines += not_compared_lines(detail.not_compared)
+            continue
+        lines.append("  " + _node_text(node, home))
+        leaves = [x.title for x in node.children if x.kind == "skill"]
+        if leaves:
+            lines += ["    " + x for x in tui.wrap(", ".join(leaves), width - 4)]
+        for c in node.children:
+            if c.kind != "skill":
+                lines.append("    " + _node_text(c, home))
+    return lines
+
+
+def _node_text(node, home):
+    if node.kind == "plugin":
+        title = "%s %s" % (tui.fmt_mark(node.mark) if node.mark is not None else "",
+                           node.title)
+        if node.version is not None:
+            title += " " + tui.fmt_version(node.version)
+    elif node.kind == "dir":
+        title = tui.short_path(node.title, home)
+    else:
+        title = node.title
+    text = "%s  %d/%d loaded" % (title.strip(), node.loaded, node.expected)
+    if node.src is not None:
+        text += "  [%s]" % tui.fmt_src(node.src)
+    agg = tui._aggregate(node)
+    return text + ("  " + agg if agg else "")
 
 
 def pending_lines(diffs):

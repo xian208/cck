@@ -31,6 +31,7 @@ DEFAULT_TIMEOUT = 20.0   # seconds; tests may lower it
 DETAILS_TIMEOUT = 10.0   # per "plugin details" call
 DETAILS_BUDGET = 30.0    # total seconds spent on failed details calls per run
 DETAILS_WORKERS = 8      # concurrent "plugin details" calls
+SCAN_CHUNK = 1 << 20     # bytes of an executable searched per regex call
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:+-]*$")
 
 
@@ -208,12 +209,40 @@ def run_claude(args, cwd=None, timeout=None):
 RUN_GLOBAL, RUN_LOCAL = "global", "local"
 
 
+# claude processes still running, so the UI can stop them when it quits
+# (it does not wait for its loading threads, which enforce the timeouts).
+_running = set()
+_running_lock = threading.Lock()
+
+
+_stopping = False   # set by stop_running: start no more claude commands
+
+
+def stop_running():
+    """SIGTERM the process group of every claude command still running,
+    and of any started later (a loading thread going on to its next call).
+    claude removes its .in_use entries on SIGTERM."""
+    global _stopping
+    with _running_lock:
+        _stopping = True
+        procs = list(_running)
+    for proc in procs:
+        if proc.returncode is not None:
+            continue   # already reaped
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def _run_claude(args, cwd=None, timeout=None):
     """(stdout | UNKNOWN, None | RUN_GLOBAL | RUN_LOCAL)."""
     args = list(args)
     if not _allowed(args):
         raise ValueError("claude command not allowed: %r" % (args,))
     exe = claude_bin()
+    if _stopping:
+        return UNKNOWN, RUN_GLOBAL
     try:
         # Own session (process group), so that on a timeout the whole group,
         # including anything claude started, is killed rather than left
@@ -228,6 +257,13 @@ def _run_claude(args, cwd=None, timeout=None):
         return UNKNOWN, RUN_GLOBAL
     except (ValueError, subprocess.SubprocessError):
         return UNKNOWN, RUN_GLOBAL
+    with _running_lock:
+        _running.add(proc)
+        if _stopping:   # stop_running ran while this one started
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
     try:
         out, _ = proc.communicate(timeout=DEFAULT_TIMEOUT if timeout is None else timeout)
     except subprocess.TimeoutExpired:
@@ -236,6 +272,9 @@ def _run_claude(args, cwd=None, timeout=None):
     except (OSError, ValueError, subprocess.SubprocessError):
         _kill_group(proc)
         return UNKNOWN, RUN_GLOBAL
+    finally:
+        with _running_lock:
+            _running.discard(proc)
     if proc.returncode != 0:
         return UNKNOWN, RUN_LOCAL
     return out, None
@@ -266,23 +305,30 @@ def _parse_json(text):
 
 
 def plugin_list(cwd=None):
-    """Parsed "claude plugin list --json" run in cwd, or UNKNOWN. After a
-    timeout or a claude executable that cannot be run, later calls in the
-    same run (until reset_memo()) return UNKNOWN at once, so many session
-    directories do not each wait for the full timeout. Other failures
-    (nonzero exit, a cwd that cannot be entered, output that is not a JSON
-    list) are remembered for that cwd only."""
+    """Parsed "claude plugin list --json" run in cwd, or UNKNOWN. Each cwd
+    is run once per run (until reset_memo()); a caller in another thread
+    waits for a call in progress and reuses its output. After a timeout or
+    a claude executable that cannot be run, later calls in the same run
+    return UNKNOWN at once, so many session directories do not each wait
+    for the full timeout. Other failures (nonzero exit, a cwd that cannot
+    be entered, output that is not a JSON list) are remembered for that cwd
+    only."""
     run = (home(), claude_bin())
     here = run + (cwd,)
-    with _details_lock:
+    with _list_lock:   # this generation's lock (see reset_memo)
         if run in _list_failed or here in _list_failed:
             return UNKNOWN
-    text, why = _run_claude(["plugin", "list", "--json"], cwd=cwd)
-    data = _parse_json(text)
-    if not isinstance(data, list):
-        with _details_lock:
-            _list_failed.add(run if why == RUN_GLOBAL else here)
-        return UNKNOWN
+        data = _list_memo.get(here)
+        if data is None:
+            gen = _list_gen
+            text, why = _run_claude(["plugin", "list", "--json"], cwd=cwd)
+            data = _parse_json(text)
+            if not isinstance(data, list):
+                if gen == _list_gen:
+                    _list_failed.add(run if why == RUN_GLOBAL else here)
+                return UNKNOWN
+            if gen == _list_gen:
+                _list_memo[here] = data
     out = []
     for p in data:
         if not isinstance(p, dict) or not isinstance(p.get("id"), str):
@@ -413,7 +459,11 @@ def _write_cache(path, text):
 
 _details_memo = {}     # (home, bin, name, version) -> PluginDetails | UNKNOWN
 _details_spent = {}    # (home, bin) -> seconds spent on failed details calls
+_details_inflight = {}  # details memo key -> Event set when the call in progress ends
 _list_failed = set()   # (home, bin) or (home, bin, cwd) whose "plugin list" failed
+_list_memo = {}        # (home, bin, cwd) -> parsed "plugin list" JSON
+_list_lock = threading.Lock()      # one "plugin list" call at a time
+_list_gen = 0          # bumped by reset_memo()
 _details_lock = threading.Lock()
 _listing_memo = {}     # (path, size, mtime_ns) -> (names | UNKNOWN, descriptions)
 _bundled_memo = {}     # cache file path -> {key: evidence}
@@ -426,7 +476,15 @@ def reset_memo():
     with _details_lock:
         _details_memo.clear()
         _details_spent.clear()
-        _list_failed.clear()
+    # Not under _list_lock, which a running "plugin list" holds: a reload
+    # must not wait for it, and calls after the reload take a new lock so
+    # they do not wait for it either. The generation keeps its result out
+    # of the memo.
+    global _list_gen, _list_lock
+    _list_gen += 1
+    _list_lock = threading.Lock()
+    _list_failed.clear()
+    _list_memo.clear()
     _listing_memo.clear()
     _bundled_memo.clear()
     _json_memo.clear()
@@ -483,11 +541,27 @@ def plugin_details(name, version=None, builtin=None):
     found, value = _details_cached(name, version, builtin)
     if found:
         return value
-    run, name, version = _details_key(name, version, builtin)
-    key = run + (name, version)
+    run, bare, cver = _details_key(name, version, builtin)
+    key = run + (bare, cver)
     with _details_lock:
         if _details_spent.get(run, 0.0) >= DETAILS_BUDGET:
             return UNKNOWN   # earlier calls kept failing; do not stall the UI
+        busy = _details_inflight.get(key)
+        if busy is None:
+            _details_inflight[key] = threading.Event()
+    if busy is not None:
+        # Another thread is running the same call: wait for its result.
+        busy.wait()
+        found, value = _details_cached(name, version, builtin)
+        return value if found else UNKNOWN
+    try:
+        return _run_details(run, bare, cver, key)
+    finally:
+        with _details_lock:
+            _details_inflight.pop(key).set()
+
+
+def _run_details(run, name, version, key):
     start = time.monotonic()
     try:
         text = run_claude(["plugin", "details", name],
@@ -602,6 +676,21 @@ def installed_records():
         if isinstance(recs, list) and recs and isinstance(recs[0], dict):
             out[pid] = recs[0]
     return out
+
+
+def scoped_installs():
+    """True when installed_plugins.json has a record at a scope other than
+    user (a project or local install, which "plugin list" may show only in
+    that directory) or cannot be read; False when it is absent or has only
+    user-scope records."""
+    data = _read_json_memo(os.path.join(claude_dir(), "plugins", "installed_plugins.json"))
+    if data is None:
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("plugins"), dict):
+        return True
+    return any(not isinstance(r, dict) or r.get("scope", "user") != "user"
+               for recs in data["plugins"].values()
+               for r in (recs if isinstance(recs, list) else [None]))
 
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
@@ -1383,12 +1472,21 @@ def _scan_pairs(exe, pairs):
         if os.fstat(fh.fileno()).st_size == 0:
             return {key: None for key in pairs}
         with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
-            for mo in pat.finditer(m):
-                s = mo.start()
-                for i, k in groups[m[s]]:
-                    if s >= i and m[s - i:s - i + len(k)] == k:
-                        for kind, key in needles[k]:
-                            found[key].add(kind)
+            # In SCAN_CHUNK pieces: one regex call holds the GIL, and a whole
+            # executable takes seconds, which would freeze the TUI. Each piece
+            # may read the longest needle past its end for the lookahead;
+            # matches starting there belong to the next piece.
+            size, longest = len(m), max(len(k) for k in needles)
+            for start in range(0, size, SCAN_CHUNK):
+                end = start + SCAN_CHUNK
+                for mo in pat.finditer(m, start, min(end + longest, size)):
+                    s = mo.start()
+                    if s >= end:
+                        break
+                    for i, k in groups[m[s]]:
+                        if s >= i and m[s - i:s - i + len(k)] == k:
+                            for kind, key in needles[k]:
+                                found[key].add(kind)
 
     def grade(key, k):
         if "adjacent" in k or {"desc", "name"} <= k or ("desc" in k and key in long_desc):
