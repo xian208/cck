@@ -1,0 +1,255 @@
+"""The spec's "must never happen" table.
+
+1. v1 writes nowhere but ~/.cache/cck/      -> HOME snapshot before/after
+2. only allow-listed claude subcommands run -> fake claude argv log
+3. uncertain values shown as certain        -> broken sources give "unknown"
+4. CJK text in the UI                       -> scan cck/*.py
+"""
+
+import io
+import json
+import os
+import re
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import fixtures as F  # noqa: E402
+from cck import cli, sources, tui  # noqa: E402
+
+ALLOWED = (["plugin", "list", "--json"], ["agents", "--json"])
+CJK = re.compile("[⺀-鿿가-힯豈-﫿＀-￯　-〿"
+                 "\U00020000-\U0002fa1f]")
+
+
+def run(argv):
+    out = io.StringIO()
+    code = cli.main(argv, out=out)
+    return code, out.getvalue()
+
+
+def run_json(argv):
+    code, text = run(argv)
+    return json.loads(text)
+
+
+def all_commands(fx):
+    server = fx.projects["server"]
+    cmds = []
+    for d in (fx.home, server, fx.projects["runner"], fx.missing_project):
+        cmds.append(["overview", "--dir", d, "--json"])
+        cmds.append(["overview", "--dir", d])
+        cmds.append(["explain", "superpowers", "--dir", d])
+        cmds.append(["explain", "brainstorming", "--dir", d, "--json"])
+    cmds += [["sessions", "--json"], ["sessions"], ["search", "pdf", "--json"],
+             ["search", "superpowers", "--dir", server], ["explain", "nope"]]
+    return cmds
+
+
+def drive_tui(fx):
+    app = tui.App(fx.home)
+    keys = ["tab", "enter", "j", "enter", "e", "x", "/", "p", "esc", "tab"]
+    keys += ["down"] * 8 + ["enter", "j", "e", "x", "t", "x", "h", "x", "r", "q"]
+    for k in keys:
+        app.handle_key(k)
+        app.render(24, 80)
+
+
+class NoWritesAndAllowedCommandsTest(unittest.TestCase):
+    def test_every_subcommand_and_tui(self):
+        with F.fake_env() as fx:
+            before = fx.snapshot()
+            for argv in all_commands(fx):
+                run(argv)
+            drive_tui(fx)
+            self.assertEqual(before, fx.snapshot())
+            calls = fx.argv_calls()
+            self.assertTrue(calls)
+            for c in calls:
+                argv = c["argv"]
+                ok = argv in ALLOWED or (len(argv) == 3 and argv[:2] == ["plugin", "details"]
+                                         and not argv[2].startswith("-"))
+                self.assertTrue(ok, argv)
+            self.assertTrue(os.path.isdir(fx.path(".cache", "cck")))
+
+    def test_with_project_claude_dirs_untouched(self):
+        with F.fake_env() as fx:
+            server = os.path.join(fx.projects["server"], ".claude")
+            stamps = {n: os.stat(os.path.join(server, n)).st_mtime_ns
+                      for n in os.listdir(server)}
+            for argv in all_commands(fx):
+                run(argv)
+            self.assertEqual(stamps, {n: os.stat(os.path.join(server, n)).st_mtime_ns
+                                      for n in os.listdir(server)})
+
+
+class BrokenSourcesTest(unittest.TestCase):
+    """Each missing or corrupt source yields "unknown", never a crash."""
+
+    def setUp(self):
+        self.ctx = F.fake_env()
+        self.fx = self.ctx.__enter__()
+        self.addCleanup(self.ctx.__exit__, None, None, None)
+        self.server = self.fx.projects["server"]
+
+    def write(self, rel, text):
+        with open(self.fx.path(*rel.split("/")), "w") as f:
+            f.write(text)
+
+    def states(self, d=None):
+        ov = run_json(["overview", "--dir", d or self.server, "--json"])
+        return {s["plugin"]["id"]: s for s in ov["states"]}
+
+    def smoke_all(self):
+        for argv in all_commands(self.fx):
+            code, _ = run(argv)
+            self.assertIn(code, (0, 1), argv)
+        drive_tui(self.fx)
+
+    def test_corrupt_user_settings(self):
+        self.write(".claude/settings.json", "{not json")
+        st = self.states()
+        self.assertEqual(st[F.SUPERPOWERS]["mark"], "unknown")
+        self.assertEqual(st[F.SUPERPOWERS]["effective"], "unknown")
+        ex = run_json(["explain", "superpowers", "--dir", self.server, "--json"])
+        self.assertEqual(ex["effective"], "unknown")
+        self.smoke_all()
+
+    def test_corrupt_local_settings(self):
+        with open(os.path.join(self.server, ".claude", "settings.local.json"), "w") as f:
+            f.write("[1, 2")
+        st = self.states()
+        self.assertEqual(st[F.FRONTEND]["mark"], "unknown")
+        self.smoke_all()
+
+    def test_corrupt_claude_json(self):
+        self.write(".claude.json", "garbage")
+        st = self.states()
+        self.assertEqual(st[F.SUPERPOWERS]["usage"]["count"], "unknown")
+        self.smoke_all()
+
+    def test_missing_claude_json_and_claude_dir(self):
+        os.remove(self.fx.path(".claude.json"))
+        st = self.states()
+        self.assertEqual(st[F.SUPERPOWERS]["usage"]["count"], "unknown")
+        import shutil
+        shutil.rmtree(self.fx.path(".claude"))
+        self.smoke_all()
+        d = run_json(["sessions", "--json"])
+        for x in d["sessions"]:
+            self.assertEqual(x["loaded"], "unknown")
+            self.assertEqual(x["session"]["pending"], "unknown")
+
+    def test_corrupt_session_file(self):
+        self.write(".claude/sessions/4242.json", "{")
+        d = run_json(["sessions", "--json"])
+        home = [x for x in d["sessions"] if x["session"]["session_id"] == F.SID_HOME][0]
+        # version still known from the transcript; tmux only from the file
+        self.assertEqual(home["session"]["version"], F.CC_VERSION)
+        self.assertEqual(home["session"]["tmux"], "unknown")
+        self.smoke_all()
+
+    def test_corrupt_transcript(self):
+        path = self.fx.transcript(self.fx.home, F.SID_HOME)
+        with open(path, "w") as f:
+            f.write("not json at all\n{\"attachment\": \"skill_listing\"\n")
+        d = run_json(["sessions", "--json"])
+        home = [x for x in d["sessions"] if x["session"]["session_id"] == F.SID_HOME][0]
+        self.assertEqual(home["loaded"], "unknown")
+        self.assertEqual(home["mcp"], "unknown")
+        self.assertEqual(home["diffs"], "unknown")
+        self.assertEqual(home["session"]["pending"], "unknown")
+        self.smoke_all()
+
+    def test_missing_transcript(self):
+        os.remove(self.fx.transcript(self.server, F.SID_BG))
+        d = run_json(["sessions", "--json"])
+        bg = [x for x in d["sessions"] if x["session"]["session_id"] == F.SID_BG][0]
+        self.assertEqual(bg["loaded"], "unknown")
+        self.assertEqual(bg["session"]["pending"], "unknown")
+        self.smoke_all()
+
+    def test_unreadable_synced_skills(self):
+        d = self.fx.path(".claude", "skills", "synced")
+        os.chmod(d, 0)
+        self.addCleanup(os.chmod, d, 0o755)
+        if os.access(d, os.R_OK):
+            self.skipTest("running as root")
+        d = run_json(["sessions", "--json"])
+        for x in d["sessions"]:
+            self.assertIn("anthropic-skills", x["expected"]["unknown_plugins"])
+        self.smoke_all()
+
+    def claude_mode(self, mode):
+        os.environ["FAKE_CLAUDE_MODE"] = mode
+        self.addCleanup(os.environ.pop, "FAKE_CLAUDE_MODE", None)
+
+    def test_claude_fails_or_garbage(self):
+        for mode in ("fail", "garbage"):
+            self.claude_mode(mode)
+            st = self.states()
+            for s in st.values():
+                self.assertEqual(s["tokens"], "unknown")
+                self.assertNotEqual(s["plugin"]["installed"], True)
+            self.assertEqual(run_json(["sessions", "--json"])["sessions"], "unknown")
+            self.smoke_all()
+
+    def test_plugin_details_fails(self):
+        self.claude_mode("fail:plugin details")
+        st = self.states()
+        self.assertEqual(st[F.SUPERPOWERS]["tokens"], "unknown")
+        self.assertEqual(st[F.SUPERPOWERS]["mark"], "G")
+
+    def test_agents_timeout(self):
+        old = sources.DEFAULT_TIMEOUT
+        sources.DEFAULT_TIMEOUT = 0.5
+        self.addCleanup(setattr, sources, "DEFAULT_TIMEOUT", old)
+        self.claude_mode("timeout:agents")
+        self.assertEqual(run_json(["sessions", "--json"])["sessions"], "unknown")
+        app = tui.App(self.fx.home)
+        self.assertIn("unknown", "\n".join(app.render(24, 80)))
+
+    def test_plugin_list_timeout(self):
+        old = sources.DEFAULT_TIMEOUT
+        sources.DEFAULT_TIMEOUT = 0.5
+        self.addCleanup(setattr, sources, "DEFAULT_TIMEOUT", old)
+        self.claude_mode("timeout:plugin list")
+        st = self.states()
+        self.assertEqual(st[F.GHOST]["plugin"]["installed"], "unknown")
+        self.assertEqual(st[F.GHOST]["effective"], "unknown")
+
+    def test_missing_claude_binary(self):
+        os.environ["CCK_CLAUDE_BIN"] = os.path.join(self.fx.root, "no-such-claude")
+        self.assertEqual(run_json(["sessions", "--json"])["sessions"], "unknown")
+        self.smoke_all()
+
+
+class NoCjkTest(unittest.TestCase):
+    def test_package_has_no_cjk(self):
+        pkg = os.path.join(ROOT, "cck")
+        files = [n for n in os.listdir(pkg) if n.endswith(".py")]
+        self.assertIn("tui.py", files)
+        self.assertIn("cli.py", files)
+        for name in files:
+            with open(os.path.join(pkg, name), encoding="utf-8") as f:
+                for i, line in enumerate(f, 1):
+                    self.assertIsNone(CJK.search(line), "%s:%d" % (name, i))
+        with open(os.path.join(ROOT, "bin", "cck"), encoding="utf-8") as f:
+            self.assertIsNone(CJK.search(f.read()))
+
+    def test_ui_strings_have_no_cjk(self):
+        text = "\n".join(tui.HELP_TEXT + [tui.LEGEND_PLUGINS, tui.LEGEND_SESSION,
+                                          tui.KEYS_LINE, tui.SEARCH_KEYS_LINE,
+                                          tui.LEGEND_PLUGINS_SHORT, tui.LEGEND_PLUGINS_TINY,
+                                          tui.LEGEND_SESSION_SHORT,
+                                          tui.KEYS_LINE_SHORT, tui.SEARCH_KEYS_LINE_SHORT,
+                                          tui.CLOSE_TEXT])
+        self.assertIsNone(CJK.search(text))
+        self.assertIsNone(CJK.search(cli.build_parser().format_help()))
+
+
+if __name__ == "__main__":
+    unittest.main()

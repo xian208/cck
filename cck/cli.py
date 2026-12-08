@@ -1,0 +1,271 @@
+"""Command line entry for cck (read-only).
+
+    cck                                   interactive UI
+    cck overview [--dir DIR] [--json]
+    cck sessions [--json]
+    cck explain NAME [--dir DIR] [--json]
+    cck search QUERY... [--dir DIR] [--json]
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+
+from . import resolve, sources, tui
+from .model import UNKNOWN
+
+
+def _print_json(obj, out):
+    json.dump(resolve.to_json(obj), out, indent=2, ensure_ascii=False)
+    out.write("\n")
+
+
+def _width():
+    return max(60, min(120, shutil.get_terminal_size((80, 24)).columns))
+
+
+# JSON keys of extra_skill_groups(), in its order (resolve.GROUP_SOURCES).
+GROUP_KEYS = ("user", "project", "user_commands", "project_commands", "account", "bundled")
+
+
+def _skill_label(s):
+    """'name', 'name (off)' with the skillOverrides value in effect, or
+    'name (ignored off)' for a value set but ignored (plugin skills); then
+    the bundled-skill and shadowing marks."""
+    off = getattr(s, "off_by", None)
+    hidden = s.override in ("off", "user-invocable-only")
+    if off is UNKNOWN and not hidden:
+        text = "%s (disableBundledSkills unknown)" % s.name
+    elif off and not hidden:
+        text = "%s (off: disableBundledSkills in %s)" % (s.name, off)
+    elif isinstance(s.override, str):
+        text = "%s (%s)" % (s.name, s.override)
+    elif isinstance(getattr(s, "override_ignored", None), str):
+        text = "%s (ignored %s)" % (s.name, s.override_ignored)
+    else:
+        text = s.name
+    if getattr(s, "shadowed_by", None):
+        text += " (shadowed by %s)" % resolve.shadow_text(s.shadowed_by)
+    if getattr(s, "seen_in", None):
+        text += " (seen in %s)" % resolve.seen_text(s.seen_in)
+    return text
+
+
+SEARCH_LEGEND = ("skill: name (skillOverrides value) [uses: Nx = used N times, "
+                 "unk = unknown]")
+
+
+def group_lines(groups, width):
+    """Short lines for the skill groups that are not plugins (user, project,
+    commands, account, bundled)."""
+    lines = []
+    for src, group in zip(resolve.GROUP_SOURCES, groups):
+        title = tui._group_title(src)
+        if group is resolve.UNKNOWN:
+            lines.append("%s: unknown" % title)
+            continue
+        if not group:
+            continue
+        head = "%s (%d): " % (title, len(group))
+        names = ", ".join(_skill_label(s) for s in group)
+        for i, line in enumerate(tui.wrap(head + names, width)):
+            lines.append(line if i == 0 else "    " + line.lstrip())
+    return lines
+
+
+def cmd_overview(args, out):
+    warm = resolve.prefetch_bundled()
+    ov = resolve.overview(args.dir)
+    warm.join()
+    groups = resolve.extra_skill_groups(ov.states, ov.dir)
+    if args.json:
+        data = resolve.to_json(ov)
+        data["skill_groups"] = {k: resolve.to_json(g) for k, g in zip(GROUP_KEYS, groups)}
+        json.dump(data, out, indent=2, ensure_ascii=False)
+        out.write("\n")
+        return 0
+    w = _width()
+    out.write("%s\n%s\n%s\n" % (tui.short_path(ov.dir, sources.home()), ov.summary,
+                                tui.plugin_header(w).rstrip()))
+    for st in ov.states:
+        out.write(tui.plugin_row_text(st, w).rstrip() + "\n")
+    extra = group_lines(groups, w)
+    if extra:
+        out.write("\n" + "\n".join(extra) + "\n")
+    out.write("\n%s\n%s\n" % (tui.LEGEND_HOME if ov.is_home else tui.LEGEND_PLUGINS,
+                               tui.LEGEND_SRC))
+    return 0
+
+
+def cmd_sessions(args, out):
+    details = resolve.session_details()
+    if args.json:
+        _print_json({"sessions": details}, out)
+        return 0
+    if details is UNKNOWN:
+        out.write("sessions: unknown (claude agents --json failed)\n")
+        return 0
+    home = sources.home()
+    vers = [tui.unk(d.session.version) or resolve.version_text(d.session.version)
+            for d in details]
+    vw = max([8] + [len(v) for v in vers])
+    # cwd varies in width, so it comes last and the other columns line up.
+    row = "%-8s %-12s %-11s %-5s %-" + str(vw) + "s %-10s %-16s %s\n"
+    out.write(row % ("id", "name", "kind", "state", "version", "tmux", "pending", "cwd"))
+    behind = None
+    for d, ver in zip(details, vers):
+        s = d.session
+        behind = behind or resolve.version_behind(s.version)
+        out.write(row % (
+            s.short_id, tui.fit(str(s.name), 12).rstrip(), tui.unk(s.kind) or s.kind,
+            tui.fmt_state(s.state), ver,
+            tui.unk(s.tmux) or str(s.tmux), tui.fmt_pending(s.pending),
+            tui.short_path(s.cwd, home)))
+        if d.diffs is not UNKNOWN:
+            for line in pending_lines(d.diffs):
+                out.write(line + "\n")
+        for line in not_compared_lines(d.not_compared):
+            out.write(line + "\n")
+    if behind:
+        out.write("\nOlder sessions: " + resolve.VERSION_NOTE % behind + ".\n")
+    out.write("\n%s\n%s\n" % (tui.LEGEND_SESSION, tui.LEGEND_SRC))
+    return 0
+
+
+def pending_lines(diffs):
+    """Diffs grouped by kind, source and reason (e.g. all skills of one
+    plugin): the names on one line, the reason indented below it."""
+    groups = {}
+    for x in diffs:
+        groups.setdefault((x.kind, tui.fmt_src(x.src), x.reason), []).append(x.name)
+    lines = []
+    for (kind, src, reason), names in groups.items():
+        what = names[0] if len(names) == 1 else "%d skills: %s" % (
+            len(names), ", ".join(names))
+        lines.append("    %s %s  [%s]" % (kind, what, src))
+        lines.append("        " + reason)
+    return lines
+
+
+def not_compared_lines(items):
+    """Names the diff could not judge, grouped by reason."""
+    groups = {}
+    for x in items or []:
+        groups.setdefault(x.reason, []).append(x.name)
+    lines = []
+    for reason, names in groups.items():
+        lines.append("    not compared: %s" % ", ".join(names))
+        lines.append("        " + reason)
+    return lines
+
+
+def cmd_explain(args, out):
+    ex = resolve.explain(args.name, args.dir)
+    if args.json:
+        _print_json(ex, out)
+    else:
+        out.write(ex.summary + "\n")
+        for line in tui.layer_lines(ex.layers, lambda p: p, inline=True):
+            out.write("  " + line + "\n")
+    return 1 if ex.kind == "unknown" else 0
+
+
+def cmd_search(args, out):
+    args.query = " ".join(args.query)   # unquoted words: one query, all must match
+    hits = resolve.search(args.query, args.dir)
+    if args.json:
+        _print_json({"query": args.query, "dir": os.path.abspath(args.dir), "hits": hits},
+                    out)
+        return 0
+    if not hits:
+        out.write("no plugin or skill matches %r %s\n" % (args.query,
+                                                         tui.BUNDLED_SEARCH_NOTE))
+        return 0
+    for h in hits:
+        if h.state is not None:
+            p = h.state.plugin
+            out.write("%s %s  src: %s\n" % (tui.fmt_mark(h.state.mark), p.id,
+                                            tui.fmt_src(h.state.src)))
+            if p.description:
+                out.write("      %s\n" % tui.fit(p.description, 74).rstrip())
+            if p.mcp_servers:
+                out.write("      MCP servers: %s\n" % ", ".join(p.mcp_servers))
+        else:
+            src = h.skills[0].source if h.skills else ""
+            out.write("    (%s)\n" % tui._group_title(src))
+        for s in h.skills:
+            out.write("      %s [%s]: %s\n" % (_skill_label(s), tui.fmt_count(s.usage),
+                                             tui.fit(s.description, 70).rstrip()))
+    home = resolve._is_home(resolve._norm(args.dir))
+    out.write("\n%s\n%s\n%s\n" % (tui.LEGEND_HOME if home else tui.LEGEND_PLUGINS,
+                                   tui.LEGEND_SRC, SEARCH_LEGEND))
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="cck", description=(
+        "Read-only view of Claude Code plugins, skills and sessions. "
+        "With no subcommand, starts the interactive UI."))
+    p.add_argument("--dir", default=None,
+                   help="directory to inspect (default: the current directory); "
+                        "may also be given after the subcommand")
+    sub = p.add_subparsers(dest="cmd")
+    # SUPPRESS: a --dir after the subcommand overrides one before it, and a
+    # missing one does not reset the top-level value.
+    d_help = "directory to inspect (default: the current directory)"
+    o = sub.add_parser("overview", help="plugin states for a directory")
+    o.add_argument("--dir", default=argparse.SUPPRESS, help=d_help)
+    o.add_argument("--json", action="store_true")
+    s = sub.add_parser("sessions", help="sessions and their pending skill differences")
+    s.add_argument("--json", action="store_true")
+    e = sub.add_parser("explain", help="why a plugin or skill is on or off here")
+    e.add_argument("name")
+    e.add_argument("--dir", default=argparse.SUPPRESS, help=d_help)
+    e.add_argument("--json", action="store_true")
+    q = sub.add_parser("search", help="search plugins and skills by name and description")
+    q.add_argument("query", nargs="+",
+                   help="words that must all match (quotes are not needed)")
+    q.add_argument("--dir", default=argparse.SUPPRESS, help=d_help)
+    q.add_argument("--json", action="store_true")
+    return p
+
+
+COMMANDS = {"overview": cmd_overview, "sessions": cmd_sessions,
+            "explain": cmd_explain, "search": cmd_search}
+
+
+class CleanWriter:
+    """Text-mode output: every control or bidi character except newline and
+    tab becomes a space (tui.clean), so a skill name or plugin id from a
+    third-party SKILL.md cannot send escape sequences to the terminal."""
+
+    def __init__(self, out):
+        self.out = out
+
+    def write(self, text):
+        return self.out.write("\n".join(
+            "\t".join(tui.clean(part) for part in line.split("\t"))
+            for line in str(text).split("\n")))
+
+    def flush(self):
+        self.out.flush()
+
+
+def main(argv=None, out=None):
+    out = out or sys.stdout
+    args = build_parser().parse_args(argv)
+    if not getattr(args, "json", False):
+        out = CleanWriter(out)
+    args.dir = args.dir or os.getcwd()
+    if args.cmd is None:
+        if not sys.stdout.isatty():
+            sys.stderr.write("cck: the interactive UI needs a terminal; "
+                             "try 'cck overview' or 'cck --help'\n")
+            return 2
+        return tui.run(args.dir)
+    try:
+        return COMMANDS[args.cmd](args, out)
+    except BrokenPipeError:
+        return 0
