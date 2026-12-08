@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import fixtures as F  # noqa: E402
 from helpers import Base  # noqa: E402
 from cck import resolve, tui  # noqa: E402
 from cck import model as M  # noqa: E402
@@ -204,6 +205,35 @@ class PlaceholderTest(BackgroundBase):
         gate.open()
         wait_idle(loader, app)
         self.assertNotIn("loading", "\n".join(app.render(H, W)))
+
+
+class ReloadTest(BackgroundBase):
+    def test_reload_keeps_the_selection(self):
+        # r is mostly used to re-check a session: the same session and row
+        # are selected again once the reloaded data has them.
+        loader = self.loader()
+        app = tui.App(self.home, loader)
+        wait_idle(loader, app)
+        app.left_sel = next(i for i, it in enumerate(app.items) if it["kind"] == "session"
+                            and it["session"].session_id == F.SID_BG)
+        app.focus = "right"
+        rows = app.right_rows(80)
+        app.right_sel = max(i for i, r in enumerate(rows) if r["sel"])
+        want = app._row_id(rows[app.right_sel])
+        gate = Gate(resolve.session_list)
+        p = mock.patch.object(resolve, "session_list", gate)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.open)
+        app.handle_key("r")
+        self.assertEqual(app.status, "reloading…")   # not "reloaded" yet
+        app.render(H, W)
+        self.assertEqual(app.status, "reloading…")
+        gate.open()
+        wait_idle(loader, app)
+        self.assertEqual(app.status, "reloaded")
+        self.assertEqual(app.current()["session"].session_id, F.SID_BG)
+        self.assertEqual(app._row_id(app.selected_row()), want)
 
 
 class PendingTokensTest(BackgroundBase):

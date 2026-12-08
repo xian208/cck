@@ -40,7 +40,9 @@ run_claude(args: list[str], cwd: str | None = None, timeout: float | None = None
     # is killed (SIGKILL), so nothing it started is left running.
 stop_running() -> None
     # SIGTERM the process group of every claude command still running
-    # (the TUI calls it when it quits without waiting for its threads).
+    # (the TUI calls it when it quits without waiting for its threads; the
+    # CLI on Ctrl-C). reset_memo() does the same for commands started
+    # before it, whose results it discards.
 plugin_list(cwd: str | None = None) -> list[Plugin] | UNKNOWN
     # parses "claude plugin list --json"; run once per cwd per run (until
     # reset_memo); concurrent callers wait for the call in progress.
@@ -197,6 +199,8 @@ session_diff(session: Session) -> SessionDetail
 explain(name: str, dir: str) -> Explanation
     # name: plugin id, bare plugin name, or skill name (full or bare); one
     # leading "/" (a slash command as typed) is dropped for the lookup.
+    # SYNCED_SKILL_PREFIX ("anthropic-skills") explains the account-synced
+    # skills as a group (kind "group").
 search(query: str, dir: str) -> list[SearchHit]
     # The query is split on whitespace into terms; text and terms are
     # lowercased with -, _ and : read as spaces. An item matches when every
@@ -215,7 +219,8 @@ extra_skill_groups(states=None, project_dir=None)
     # bundled: bare names from recent skill_listings found in the executable.
     # With project_dir, each skill's effective skillOverrides value is set,
     # bundled skills get off_by (disableBundledSkills: layer or UNKNOWN) and
-    # seen_in when that directory's newest transcript did not load them.
+    # seen_in when that directory's newest transcript did not load them (or
+    # it has none, or it cannot be read).
     # Skills shadowed by an earlier one of the same bare name (personal over
     # project, skill over command) get shadowed_by.
 prefetch_list(details: bool = False) -> threading.Thread
@@ -239,8 +244,15 @@ version_behind(version) -> str | None
     # current_version() when the session version is lower, else None.
 version_text(version) -> str
     # "2.1.317 (current 2.1.339)" when behind, else the version.
-shadow_text(src) -> str; seen_text(seen_in) -> str
-    # "user skill", "project command", ...; "2.1.317, ~/dir".
+shadow_text(src) -> str; seen_text(seen_in) -> str; seen_sentence(seen_in) -> str
+    # "user skill", "project command", ...; "2.1.317, ~/dir"; the explain
+    # sentence, worded by seen_in["why"].
+stale_indexes(states) -> list[(marketplace, days)]; stale_text(stale) -> str
+    # marketplaces whose local index is older than STALE_DAYS (cck overview
+    # prints "stale marketplace index: <name> (44d)" under the summary).
+skill_label_parts(skill) -> list[(kind, text)]
+    # Ordered status marks of a skill row (override / ignored, bundled off,
+    # shadowed, seen in), shared by the CLI and the TUI.
 overview(dir: str, with_tokens: bool = True) -> Overview
     # "claude plugin list" runs once in LIST_CWD ("/") for every directory,
     # except in a directory whose project or local settings cannot be read
@@ -296,6 +308,10 @@ class _Sentinel:
 
 UNKNOWN = _Sentinel("UNKNOWN", "unknown", "unknown")
 NA = _Sentinel("NA", "·", "n/a")
+# A skill with no skillUsage entry although skillUsage was read: skillUsage
+# only lists skills that were invoked. Not 0 (cck cannot tell that it was
+# never used), and not UNKNOWN (the file was read).
+NONE_RECORDED = _Sentinel("NONE_RECORDED", "none", "none")
 UNKNOWN_SHORT = "unk"
 
 
@@ -423,10 +439,14 @@ class Skill:
     seen_in: Any = None            # bundled skills not loaded by the newest
                                    # transcript of the directory shown:
                                    # {"version": ..., "dir": ...} of the
-                                   # transcript that loaded it; else None
+                                   # transcript that loaded it, and "why":
+                                   # "no session" (none here), "unreadable"
+                                   # or "not loaded"; else None
     shadowed_by: Any = None        # LAYER_* of a skill or command with the same
                                    # bare name that takes precedence, else None
-    usage: Any = field(default_factory=Usage)   # from skillUsage; count UNKNOWN if absent
+    usage: Any = field(default_factory=Usage)   # from skillUsage; count NONE_RECORDED
+                                   # when skillUsage was read but has no entry,
+                                   # UNKNOWN when it could not be read
 
 
 @dataclass
@@ -593,7 +613,7 @@ class TreeNode:
 class Explanation:
     name: str
     dir: str
-    kind: str                      # "plugin" | "skill" | "unknown"
+    kind: str                      # "plugin" | "skill" | "group" (anthropic-skills) | "unknown"
     effective: Any = UNKNOWN       # bool | UNKNOWN
     decided_by: Any = UNKNOWN      # LAYER_* | UNKNOWN
     layers: list = field(default_factory=list)       # list[LayerReason]

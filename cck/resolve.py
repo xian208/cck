@@ -37,7 +37,7 @@ from .model import (
     LAYER_BUILTIN, LAYER_BUNDLED, LAYER_LOCAL, LAYER_PROJECT,
     LAYER_PROJECT_COMMANDS, LAYER_PROJECT_SKILLS, LAYER_SKILLS, LAYER_USER,
     LAYER_USER_COMMANDS, MARK_GLOBAL, MARK_MISSING, MARK_OFF, MARK_OFF_HERE,
-    MARK_PROJECT, MARK_READONLY, MARK_READONLY_OFF, NA, SETTINGS_LAYERS,
+    MARK_PROJECT, MARK_READONLY, MARK_READONLY_OFF, NA, NONE_RECORDED, SETTINGS_LAYERS,
     SKILL_OVERRIDE_HIDDEN, SRC_ABBR, SYNCED_SCOPE, SYNCED_SKILL_PREFIX, UNKNOWN, Bundled,
     ExpectedSkills, Explanation, LayerReason, NotCompared, Overview, Plugin,
     PluginState, SearchHit, Session, SessionDetail, Skill, SkillDiff, TreeNode,
@@ -234,6 +234,16 @@ def _usage_of(table, key):
     return Usage()
 
 
+def _skill_usage(table, key):
+    """Like _usage_of, for skillUsage, which only lists skills that were
+    invoked: a missing key in a table that was read is NONE_RECORDED, not
+    UNKNOWN. (pluginUsage lists unused plugins with 0, so there a missing
+    key stays unknown.)"""
+    if isinstance(table, dict) and key not in table:
+        return Usage(count=NONE_RECORDED)
+    return _usage_of(table, key)
+
+
 def _builtin_skills(p, details):
     """Skills of a built-in plugin from "plugin details" (bare names, as in
     skill_listing), or UNKNOWN."""
@@ -370,7 +380,7 @@ def _states(project_dir, with_tokens=True):
             for s in skills:
                 s.plugin_id = p.id
                 s.override, _, s.override_ignored = _effective_override(s, layers, home)
-                s.usage = _usage_of(skill_use, s.name)
+                s.usage = _skill_usage(skill_use, s.name)
         tokens = UNKNOWN
         if with_tokens and det is not UNKNOWN:
             tokens = det.always_on_tokens
@@ -542,7 +552,7 @@ BARE_UNKNOWN = (USER_SKILLS_UNKNOWN, PROJECT_SKILLS_UNKNOWN, USER_COMMANDS_UNKNO
 def _with_usage(skills, table):
     if skills is not UNKNOWN:
         for s in skills:
-            s.usage = _usage_of(table, s.name)
+            s.usage = _skill_usage(table, s.name)
     return skills
 
 
@@ -1340,8 +1350,12 @@ def sessions():
 # ---------------------------------------------------------------- explain
 
 def _uses(usage):
+    """'used 3x', 'used unknown times' or, for a skill without a skillUsage
+    entry, 'no use recorded in skillUsage'."""
     c = getattr(usage, "count", UNKNOWN)
-    return "%dx" % c if isinstance(c, int) else "unknown times"
+    if c is NONE_RECORDED:
+        return "no use recorded in skillUsage"
+    return "used " + ("%dx" % c if isinstance(c, int) else "unknown times")
 
 
 def _age_days(iso):
@@ -1370,6 +1384,25 @@ def _index_text(p):
         return "marketplace index updated %s" % when[:10]
     return "marketplace index updated %s, %dd ago%s" % (
         when[:10], days, ", stale" if days > STALE_DAYS else "")
+
+
+def stale_indexes(states):
+    """[(marketplace, days)] of the marketplaces whose local index is older
+    than STALE_DAYS, for the plugins in states (once each, by name)."""
+    out = {}
+    for st in states:
+        p = st.plugin
+        days = _age_days(p.index_updated)
+        if days is not None and days > STALE_DAYS and p.marketplace:
+            out[p.marketplace] = days
+    return sorted(out.items())
+
+
+def stale_text(stale):
+    """'stale marketplace index: knowledge-work-plugins (44d)', or ""."""
+    if not stale:
+        return ""
+    return "stale marketplace index: " + ", ".join("%s (%dd)" % x for x in stale)
 
 
 def _latest_text(p):
@@ -1661,12 +1694,11 @@ def _explain(name, dir, follow_alias, shown=None):
         if hit is not None:
             b, t = hit
             skill = Skill(name=name, short=name, source=LAYER_BUNDLED)
-            skill.usage = _usage_of(sources.usage().get("skills", UNKNOWN), name)
+            skill.usage = _skill_usage(sources.usage().get("skills", UNKNOWN), name)
             ex = _explain_skill(skill, None, layers, home, d, bundled_text(b))
             seen = _seen_elsewhere(name, d, t)
             if seen is not None:
-                ex.summary += (" The newest session in this directory did not load it; "
-                               "it was seen in %s." % seen_text(seen))
+                ex.summary += " " + seen_sentence(seen)
             return ex
     if skill is None and follow_alias:
         canon = _alias_target(name, d)
@@ -1674,6 +1706,9 @@ def _explain(name, dir, follow_alias, shown=None):
             ex = _explain(canon, d, follow_alias=False)
             ex.summary = "%s: alias of %s. %s" % (shown, canon, ex.summary)
             return ex
+    if skill is None and name == SYNCED_SKILL_PREFIX:
+        # cck shows the account-synced skills as one plugin-level node.
+        return _explain_synced(shown, d, layers, home)
     if skill is None:
         if not list_ok:
             text = ("%s: unknown (claude plugin list failed, so installed plugins "
@@ -1692,6 +1727,39 @@ def _explain(name, dir, follow_alias, shown=None):
         _also_bundled(ex, name, d)   # a bare name shared by a plugin skill
     _also_shadowed(ex, skill, st, pools)
     return ex
+
+
+def _explain_synced(shown, d, layers, home):
+    """Explanation of the account-synced skills as a group (the
+    anthropic-skills node of the session tree): where they come from, how
+    many, and each one's skillOverrides value here."""
+    skills = _synced_skills()
+    where = os.path.join(sources.claude_dir(), "skills", "synced")
+    if skills is UNKNOWN:
+        return Explanation(name=shown, dir=d, kind="group", effective=UNKNOWN,
+                           decided_by=LAYER_ACCOUNT, summary=(
+                               "%s: account-synced skills from claude.ai; unknown (%s "
+                               "could not be read)." % (shown, _short_home(where))))
+    ids = sorted({os.path.relpath(s.path, where).split(os.sep)[0]
+                  for s in skills if isinstance(s.path, str)})
+    names = []
+    for s in skills:
+        value, olayer, _ = _effective_override(s, layers, home)
+        if value is UNKNOWN:
+            names.append("%s (skillOverrides unknown)" % s.short)
+        elif value:
+            names.append("%s (%s in %s)" % (s.short, value, LAYER_TEXT[olayer]))
+        else:
+            names.append(s.short)
+    src = _short_home(os.path.join(where, ids[0] if len(ids) == 1 else "<id>"))
+    summary = ("%s: account-synced skills from claude.ai (%s), %d skill%s, read-only "
+               "in cck." % (shown, src, len(skills), "" if len(skills) == 1 else "s"))
+    if names:
+        summary += " Skills (with any skillOverrides value in effect here): %s." % (
+            ", ".join(names))
+    summary += " " + UNTESTED_NOTE % "account-synced skills"
+    return Explanation(name=shown, dir=d, kind="group", effective=NA,
+                       decided_by=LAYER_ACCOUNT, summary=summary)
 
 
 # How a skill or command source is named when one shadows another.
@@ -1838,15 +1906,78 @@ def _seen_in(t):
             "dir": sources.transcript_project_dir(t) or UNKNOWN}
 
 
-def _seen_elsewhere(name, d, t):
-    """_seen_in(t) when directory d's newest transcript did not load name
-    (so a bundled skill found in another session is not shown as loaded
-    here); None when it did."""
+# Why a bundled skill is marked seen in another directory (seen_in["why"]).
+SEEN_NO_SESSION = "no session"     # d has no transcript
+SEEN_UNREADABLE = "unreadable"     # d's newest transcript could not be read
+SEEN_NOT_LOADED = "not loaded"     # d's newest transcript did not load it
+_SEEN_LEAD = {
+    SEEN_NO_SESSION: "No session has run in this directory yet",
+    SEEN_UNREADABLE: "Whether the newest session here loaded it is unknown",
+    SEEN_NOT_LOADED: "The newest session in this directory did not load it",
+}
+
+
+def _own_loaded(d):
+    """Names loaded by directory d's newest transcript; None when d has no
+    transcript, UNKNOWN when it cannot be read."""
     own = sources.latest_transcript(d)
-    loaded = sources.loaded_skills(own) if own else UNKNOWN
-    if loaded is not UNKNOWN and name in loaded:
+    return sources.loaded_skills(own) if own else None
+
+
+def _seen_elsewhere(name, d, t, own=False):
+    """_seen_in(t) plus "why" when directory d's newest transcript did not
+    load name or cannot tell (so a bundled skill found in another session is
+    not shown as loaded here); None when it did. own: _own_loaded(d), if
+    already known."""
+    own = _own_loaded(d) if own is False else own
+    if own is None:
+        why = SEEN_NO_SESSION
+    elif own is UNKNOWN:
+        why = SEEN_UNREADABLE
+    elif name in own:
         return None
-    return _seen_in(t)
+    else:
+        why = SEEN_NOT_LOADED
+    return dict(_seen_in(t), why=why)
+
+
+def seen_sentence(seen):
+    """The sentence explain and the overview's e add for a Skill.seen_in
+    value: 'No session has run in this directory yet; it was seen in X.'"""
+    why = seen.get("why") if isinstance(seen, dict) else None
+    return "%s; it was seen in %s." % (_SEEN_LEAD.get(why, _SEEN_LEAD[SEEN_NOT_LOADED]),
+                                       seen_text(seen))
+
+
+# Kinds of skill_label_parts() entries.
+LABEL_BUNDLED_UNKNOWN = "bundled unknown"   # disableBundledSkills cannot be told
+LABEL_BUNDLED_OFF = "bundled off"           # value: the deciding layer
+LABEL_OVERRIDE = "override"                 # value: the skillOverrides value
+LABEL_IGNORED = "ignored"                   # value: an ignored skillOverrides value
+LABEL_SHADOWED = "shadowed"                 # value: LAYER_* that takes precedence
+LABEL_SEEN = "seen"                         # value: Skill.seen_in
+
+
+def skill_label_parts(s):
+    """[(kind, value)] of the status marks of a skill row, in order: the
+    override, or what replaces it (disableBundledSkills unless a hiding
+    override applies; an ignored value for plugin skills), then shadowed,
+    then seen in. The CLI writes them all; the TUI picks one."""
+    parts = []
+    hidden = s.override in SKILL_OVERRIDE_HIDDEN
+    if s.off_by is UNKNOWN and not hidden:
+        parts.append((LABEL_BUNDLED_UNKNOWN, None))
+    elif s.off_by and not hidden:
+        parts.append((LABEL_BUNDLED_OFF, s.off_by))
+    elif isinstance(s.override, str):
+        parts.append((LABEL_OVERRIDE, s.override))
+    elif isinstance(s.override_ignored, str):
+        parts.append((LABEL_IGNORED, s.override_ignored))
+    if s.shadowed_by:
+        parts.append((LABEL_SHADOWED, s.shadowed_by))
+    if s.seen_in:
+        parts.append((LABEL_SEEN, s.seen_in))
+    return parts
 
 
 def seen_text(seen):
@@ -1908,7 +2039,7 @@ def _explain_skill(skill, st, layers, home, d, origin=None):
             ov_text = "skillOverrides %r is set but ignored" % ignored
         else:
             ov_text = "no skillOverrides entry"
-    summary = "%s: %s; %s; used %s." % (skill.name, origin, ov_text, _uses(skill.usage))
+    summary = "%s: %s; %s; %s." % (skill.name, origin, ov_text, _uses(skill.usage))
     kind, untested = _override_kind(skill)
     note = _override_note(skill, olayer, st is not None and st.effective is False)
     # A plugin skill gets the caveat only when a skillOverrides entry is set
@@ -2028,13 +2159,11 @@ def extra_skill_groups(states=None, project_dir=None):
         # The bundled group is a union over every directory's newest
         # transcript: a name this directory's newest one did not load is
         # marked with where it was seen, so it is not shown as loaded here.
-        own = sources.latest_transcript(d)
-        loaded = sources.loaded_skills(own) if own else UNKNOWN
-        loaded = set(loaded) if loaded is not UNKNOWN else set()
+        own = _own_loaded(d)
         for s in bundled:
             t = origins.get(s.name)
-            if t is not None and s.name not in loaded:
-                s.seen_in = _seen_in(t)
+            if t is not None:
+                s.seen_in = _seen_elsewhere(s.name, d, t, own)
     return groups
 
 
@@ -2057,7 +2186,7 @@ def _bundled_skills(known, origins=None):
         for n in sorted(found):
             seen.add(n)
             s = Skill(name=n, short=n, description=found[n][1], source=LAYER_BUNDLED)
-            s.usage = _usage_of(table, n)
+            s.usage = _skill_usage(table, n)
             if origins is not None:
                 origins[n] = t
             out.append(s)

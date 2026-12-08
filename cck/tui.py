@@ -17,7 +17,8 @@ from . import resolve, sources
 from .model import (
     DIFF_ADD, DIFF_REMOVE, DIFF_UNEXPLAINED, LATEST_OUTDATED, LAYER_ACCOUNT,
     LAYER_BUNDLED, LAYER_PROJECT_COMMANDS, LAYER_PROJECT_SKILLS, LAYER_SKILLS,
-    LAYER_USER_COMMANDS, NA, SRC_ABBR, UNKNOWN, UNKNOWN_SHORT,
+    LAYER_USER_COMMANDS, NA, NONE_RECORDED, SKILL_OVERRIDE_HIDDEN, SRC_ABBR, UNKNOWN,
+    UNKNOWN_SHORT,
 )
 
 _T0 = time.monotonic()
@@ -93,7 +94,8 @@ HELP_TEXT = [
     "Columns",
     "  st      mark (above)",
     "  ver     installed version    latest  from the local marketplace copy",
-    "  uses    times used, as counted by Claude Code",
+    "  uses    times used, as counted by Claude Code; none: a skill with",
+    "          no entry in skillUsage (it lists only skills used so far)",
     "  tok     always-on token estimate (from claude plugin details;",
     "          … while that still runs in the background)",
     "  src     the deciding settings layer: user, proj (project), locl",
@@ -219,6 +221,8 @@ def fmt_installed(plugin, width=7):
 
 def fmt_count(usage):
     c = getattr(usage, "count", UNKNOWN)
+    if c is NONE_RECORDED:
+        return NONE_RECORDED.text
     u = unk(c)
     return u if u is not None else "%dx" % c
 
@@ -408,23 +412,36 @@ def plugin_row_text(state, width):
         "tok": fmt_tokens(state.tokens), "src": fmt_src(state.src)})
 
 
+def _short_label(parts):
+    """The one mark a skill row has room for (the CLI writes them all): the
+    first of resolve.skill_label_parts, except that shadowed goes before an
+    override that does not hide the skill (it is not loaded either way)."""
+    kinds = dict(parts)
+    if not parts:
+        return ""
+    kind, v = parts[0]
+    if resolve.LABEL_SHADOWED in kinds and kind == resolve.LABEL_OVERRIDE \
+            and v not in SKILL_OVERRIDE_HIDDEN:
+        kind, v = resolve.LABEL_SHADOWED, kinds[resolve.LABEL_SHADOWED]
+    if kind == resolve.LABEL_BUNDLED_UNKNOWN:
+        return "unk (disableBundledSkills)"
+    if kind == resolve.LABEL_BUNDLED_OFF:
+        return "off (disableBundledSkills)"
+    if kind == resolve.LABEL_OVERRIDE:
+        return v
+    if kind == resolve.LABEL_IGNORED:
+        return "(ignored %s)" % v
+    if kind == resolve.LABEL_SHADOWED:
+        return "shadowed"
+    ver = v.get("version") if isinstance(v, dict) else None
+    return "seen in %s" % (ver if isinstance(ver, str) else "another dir")
+
+
 def skill_row_text(skill, width, src=None):
     """Skill line under a plugin: name (and override) span the plugin table's
     name/ver/latest columns, uses and src line up with the plugin row."""
     label = skill.short if ":" in skill.name else skill.name
-    ov = skill.override if isinstance(skill.override, str) else ""
-    if not ov and isinstance(skill.override_ignored, str):
-        ov = "(ignored %s)" % skill.override_ignored
-    off = getattr(skill, "off_by", None)
-    if off is UNKNOWN and ov not in ("off", "user-invocable-only"):
-        ov = "unk (disableBundledSkills)"
-    elif off and ov not in ("off", "user-invocable-only"):
-        ov = "off (disableBundledSkills)"
-    if not ov and getattr(skill, "shadowed_by", None):
-        ov = "shadowed"
-    if not ov and getattr(skill, "seen_in", None):
-        v = skill.seen_in.get("version") if isinstance(skill.seen_in, dict) else None
-        ov = "seen in %s" % (v if isinstance(v, str) else "another dir")
+    ov = _short_label(resolve.skill_label_parts(skill))
     cols = plugin_cols(width)
     names = [c for c, _ in cols]
     left = 1 + sum(w + 1 for c, w in cols[:names.index("uses")]) - 7
@@ -445,8 +462,11 @@ def skill_row_text(skill, width, src=None):
     return fit("      " + text + " " + " ".join(tail), width)
 
 
-def group_row_text(title, count, width, src):
-    text = "     %s (%s)" % (title, unk(count) or count)
+def group_row_text(title, count, width, src, is_open=None):
+    """A skill group row of the project view; is_open (True / False) adds
+    the fold mark before the title, None leaves the space blank."""
+    mark = " " if is_open is None else OPEN_MARK if is_open else CLOSED_MARK
+    text = "   %s %s (%s)" % (mark, title, unk(count) or count)
     return fit(fit(text, width - 5) + " " + fit(fmt_src(src), 4), width)
 
 
@@ -466,6 +486,7 @@ def overview_rows(overview, expanded, width, query="", groups=None):
             else:
                 src = h.skills[0].source if h.skills else LAYER_SKILLS
                 rows.append({"kind": "group", "sel": True, "key": "group:" + src,
+                             "skills": h.skills,
                              "text": group_row_text(_group_title(src), len(h.skills),
                                                     width, src)})
                 for s in h.skills:
@@ -477,7 +498,7 @@ def overview_rows(overview, expanded, width, query="", groups=None):
                 "  " + BUNDLED_SEARCH_NOTE, width)})
         return rows
     for st in overview.states:
-        rows.append(_plugin_row(st, width))
+        rows.append(_plugin_row(st, width, st.plugin.id in expanded))
         if st.plugin.id in expanded:
             if st.skills is UNKNOWN:
                 rows.append({"kind": "note", "sel": False,
@@ -501,7 +522,8 @@ def overview_rows(overview, expanded, width, query="", groups=None):
         src = group[0].source
         key = "group:" + src
         rows.append({"kind": "group", "sel": True, "key": key, "skills": group,
-                     "text": group_row_text(_group_title(src), len(group), width, src)})
+                     "text": group_row_text(_group_title(src), len(group), width, src,
+                                            key in expanded)})
         if key in expanded:
             for s in group:
                 rows.append(_skill_row(s, width, None))
@@ -580,40 +602,68 @@ def row_description(row):
     return row["node"].description
 
 
-def skill_status_text(s):
+def skill_status_text(s, summary=""):
     """Sentences about a project-view skill's status (override, bundled
-    off, shadowed, seen in); shown by e, not in the description bar."""
-    ov = " Override: %s." % s.override if isinstance(s.override, str) else ""
+    off, shadowed, seen in, uses); shown by e, not in the description bar.
+    Sentences that summary (the explain summary shown below them) already
+    holds are left out."""
+    parts = []
     if isinstance(s.override_ignored, str):
-        ov = (" skillOverrides %r is set but has no effect on plugin skills."
-              % s.override_ignored)
+        parts.append("skillOverrides %r is set but has no effect on plugin skills."
+                     % s.override_ignored)
+    elif isinstance(s.override, str):
+        parts.append("Override: %s." % s.override)
     if s.off_by is UNKNOWN:
-        ov += " Unknown: %s, so whether it loads here is unknown." % (
-            resolve.BUNDLED_OFF_UNKNOWN)
-    elif getattr(s, "off_by", None):
-        ov += (" Off: disableBundledSkills is true in %s (inferred from the "
-               "Claude Code executable, not tested)." % resolve.LAYER_TEXT.get(
-                   s.off_by, s.off_by))
-    if getattr(s, "shadowed_by", None):
-        ov += (" Shadowed: a %s of the same name takes precedence, so this "
-               "one is not loaded." % resolve.shadow_text(s.shadowed_by))
-    if getattr(s, "seen_in", None):
-        ov += (" The newest session in this directory did not load it; seen "
-               "in %s." % resolve.seen_text(s.seen_in))
-    return ov + " Used %s." % resolve._uses(s.usage)
+        parts.append("Unknown: %s, so whether it loads here is unknown." % (
+            resolve.BUNDLED_OFF_UNKNOWN))
+    elif s.off_by:
+        parts.append("Off: disableBundledSkills is true in %s (inferred from the "
+                     "Claude Code executable, not tested)." % resolve.LAYER_TEXT.get(
+                         s.off_by, s.off_by))
+    if s.shadowed_by:
+        parts.append("Shadowed: a %s of the same name takes precedence, so this "
+                     "one is not loaded." % resolve.shadow_text(s.shadowed_by))
+    if s.seen_in:
+        parts.append(resolve.seen_sentence(s.seen_in))
+    uses = resolve._uses(s.usage)
+    parts.append(uses[0].upper() + uses[1:] + ".")
+    low = summary.lower()
+    return " ".join(p for p in parts if p.rstrip(".").lower() not in low)
 
 
 def _group_title(src):
     return GROUP_TITLES.get(src, "user skills")
 
 
-def _plugin_row(st, width):
+def group_overlay(row):
+    """(title, lines) of e on a project-view skill group row: what the
+    group is (as in the description bar), its count and its skills."""
+    src = row["key"][len("group:"):]
+    title = _group_title(src)
+    skills = row.get("skills")
+    lines = [GROUP_TEXT.get(src, GROUP_TEXT[LAYER_SKILLS]), ""]
+    if skills is UNKNOWN:
+        lines.append("Skills: unknown (the directory could not be read).")
+    else:
+        skills = skills or []
+        lines.append("%d skill%s: %s" % (len(skills), "" if len(skills) == 1 else "s",
+                                         ", ".join(s.name for s in skills)))
+        lines += ["", "Open the group (enter) and select a skill; e explains it."]
+    return ("explain " + title, lines + ["", CLOSE_TEXT])
+
+
+def _plugin_row(st, width, is_open=None):
+    """is_open (True / False): the fold mark goes in the blank first column,
+    so the name keeps its width."""
+    text = plugin_row_text(st, width)
+    if is_open is not None and text.startswith(" "):
+        text = (OPEN_MARK if is_open else CLOSED_MARK) + text[1:]
     return {"kind": "plugin", "sel": True, "key": st.plugin.id, "state": st,
-            "text": plugin_row_text(st, width)}
+            "text": text}
 
 
 def _skill_row(skill, width, st):
-    off = getattr(skill, "off_by", None)
+    off = skill.off_by
     if st is not None:
         src = st.src
     elif off is UNKNOWN:
@@ -675,6 +725,8 @@ def _container_title(node, avail, home):
     if node.kind == "plugin":
         mark = fmt_mark(node.mark) if node.mark is not None else "   "
         ver = "" if node.version is None else " " + fmt_version(node.version)
+        if dwidth("%s %s%s" % (mark, clean(node.title), ver)) > avail:
+            ver = ""   # let fit cut the name, not leave a version stub
         return "%s %s%s" % (mark, node.title, ver)
     if node.kind == "dir":
         return short_path(node.title, home, avail)
@@ -783,7 +835,7 @@ def _session_summary(detail, short, mcp=True, split=True):
         head = "loaded %d (%s)" % (len(names), " + ".join(split_parts)) if split \
             else "loaded %d" % len(names)
     parts = [head, fmt_pending(detail.session.pending)]
-    n = len(getattr(detail, "not_compared", None) or [])
+    n = len(detail.not_compared or [])
     if n:
         parts.append(fmt_not_compared(n, short))
     if not mcp:
@@ -800,7 +852,7 @@ def not_compared_text(detail, version=None):
     could not judge, or "": e.g. '10 account-synced plugin skills not loaded
     (session kind or version 2.1.317 may not load them); select a row for
     details.'"""
-    items = getattr(detail, "not_compared", None) or [] if detail is not None else []
+    items = (detail.not_compared or []) if detail is not None else []
     if not items:
         return ""
     kinds, loaded, bundled = {}, 0, 0
@@ -892,6 +944,15 @@ def left_items(projects, sessions, home, badges=None, not_compared=None, loading
     return items
 
 
+def session_name(s):
+    """The name the left pane shows for a session instead of its short id,
+    or None (no name, the name is the id, or a background session)."""
+    if s.kind == "background" or not isinstance(s.name, str) or not s.name \
+            or s.name == s.short_id:
+        return None
+    return s.name
+
+
 def left_text(item, width, home, selected):
     mark = ">" if selected else " "
     if item["kind"] == "project":
@@ -903,9 +964,7 @@ def left_text(item, width, home, selected):
     if item["kind"] == "session":
         s = item["session"]
         st = fmt_state(s.state)
-        name = s.name if isinstance(s.name, str) and s.name else s.short_id
-        if s.kind == "background":
-            name = s.short_id
+        name = session_name(s) or s.short_id
         rest = width - 3 - 1 - 4
         nw = max(4, min(12, dwidth(clean(name)), rest - 5))
         where = short_path(s.cwd, home, rest - nw - 1)
@@ -1043,6 +1102,19 @@ class Loader:
 
 # ---------------------------------------------------------------- app state
 
+RELOADING = "reloading…"
+
+
+def _tail_fit(head, text, width):
+    """head + the end of text, at most width columns."""
+    tail, w = "", width - dwidth(head)
+    for ch in reversed(clean(text)):
+        if dwidth(ch + tail) > w:
+            break
+        tail = ch + tail
+    return head + tail
+
+
 class App:
     def __init__(self, start_dir=None, loader=None):
         self.loader = loader or Loader()
@@ -1053,7 +1125,8 @@ class App:
         self.right_sel = 0
         self.right_top = 0
         self.expanded = set()      # project view: open plugin and group keys
-        self.open = {}             # session view: node key -> open (else default_open)
+        self.open = {}             # session view: session id -> {node key: open}
+                                   # (else default_open), so each session keeps its own
         self.query = ""
         self.searching = False
         self._overlay = None       # (title, [lines]) or None
@@ -1064,6 +1137,7 @@ class App:
         self.too_small = False
         self._right_sel_ok = True
         self._page = {"left": 10, "right": 10, "overlay": 10}   # rows at the last render
+        self._restore = None       # (left item id, right row id) to reselect after r
         self.load()
 
     @property
@@ -1124,6 +1198,53 @@ class App:
                                 loading=details is None)
         if not self.items[min(self.left_sel, len(self.items) - 1)]["sel"]:
             self.left_sel = next((i for i, it in enumerate(self.items) if it["sel"]), 0)
+        self._apply_restore()
+
+    @staticmethod
+    def _item_id(it):
+        if it is None:
+            return None
+        if it["kind"] == "project":
+            return ("project", os.path.realpath(it["project"].path))
+        return ("session", it["session"].session_id)
+
+    @staticmethod
+    def _row_id(row):
+        if row is None:
+            return None
+        name = row.get("key") or row.get("name") or (
+            row["skill"].name if row.get("skill") is not None else None)
+        return (row["kind"], name, row.get("parent")) if name else None
+
+    def _apply_restore(self):
+        """After r: select the left item and right row that were selected
+        before, once they are there again (the session list and the right
+        pane load in the background); give up when loading ends without
+        them, keeping the fallback selection."""
+        if self._restore is None:
+            return
+        left_id, right_id = self._restore
+        idle = not self.loader.busy()
+        if left_id is not None and self._item_id(self.current()) != left_id:
+            i = next((i for i, it in enumerate(self.items)
+                      if it["sel"] and self._item_id(it) == left_id), None)
+            if i is None:
+                if idle:
+                    self._restore = None
+                return
+            self.left_sel = i
+            self.right_sel = self.right_top = 0
+        if right_id is None or self.focus != "right":
+            self._restore = None
+            return
+        rows = self.right_rows(80)
+        i = next((i for i, r in enumerate(rows) if r["sel"] and self._row_id(r) == right_id),
+                 None)
+        if i is not None:
+            self.right_sel = i
+            self._restore = None
+        elif idle:
+            self._restore = None
 
     def current(self):
         if not self.items or not self.items[self.left_sel]["sel"]:
@@ -1137,6 +1258,13 @@ class App:
         if it["kind"] == "project":
             return it["project"].path
         return it["session"].cwd or self.home
+
+    def session_open(self):
+        """Fold state of the selected session's tree: {node key: open}."""
+        it = self.current()
+        sid = it["session"].session_id if it is not None and it["kind"] == "session" \
+            else None
+        return self.open.setdefault(sid, {})
 
     def current_detail(self):
         it = self.current()
@@ -1157,7 +1285,7 @@ class App:
             if d is None:
                 return [] if self.details is not None else [{
                     "kind": "empty", "sel": False, "text": fit("  loading skills…", width)}]
-            rows = session_rows(d, width, self.open, self.query, self.home)
+            rows = session_rows(d, width, self.session_open(), self.query, self.home)
             if self.query and not any(r["kind"] == "sskill" for r in rows):
                 rows.append({"kind": "empty", "sel": False, "text": fit(
                     "  no skill in this session matches %r" % self.query, width)})
@@ -1177,6 +1305,8 @@ class App:
     def handle_key(self, key):
         """key: 'up','down','tab','enter','esc','backspace','resize' or one char."""
         self._sync()
+        if key != "resize":
+            self._restore = None   # the user moves on; do not pull them back
         if self.too_small:
             # The too-small screen offers only "q quit"; other keys would
             # change state the user cannot see.
@@ -1235,11 +1365,16 @@ class App:
         elif key == "t":
             self._tmux()
         elif key == "r":
+            # Reload is mostly used to re-check a session: keep it (and the
+            # selected row) selected once the reloaded data has it.
+            want = (self._item_id(self.current()), self._row_id(self.selected_row()))
             self.loader.reset()
             self.load()
             self.right_top = 0
             self.right_sel = self._first_right(0) if self.focus == "right" else 0
-            self.status = "reloaded"
+            self._restore = want
+            self._apply_restore()
+            self.status = RELOADING if self.loader.busy() else "reloaded"
         elif key == "h":
             self.overlay = ("help", HELP_TEXT)
 
@@ -1323,14 +1458,14 @@ class App:
         if row and row["kind"] in ("plugin", "group"):
             self.expanded.symmetric_difference_update({row["key"]})
         elif row and row["kind"] == "snode":
-            self.open[row["key"]] = not row["open"]
+            self.session_open()[row["key"]] = not row["open"]
 
     def _is_open(self, row):
         return row["open"] if row["kind"] == "snode" else row["key"] in self.expanded
 
     def _set_open(self, row, value):
         if row["kind"] == "snode":
-            self.open[row["key"]] = value
+            self.session_open()[row["key"]] = value
         elif value:
             self.expanded.add(row["key"])
         else:
@@ -1365,7 +1500,8 @@ class App:
                 for n in ns:
                     if n.kind != "skill":
                         nodes.append({"kind": "snode", "key": n.key,
-                                      "open": self.open.get(n.key, default_open(n))})
+                                      "open": self.session_open().get(
+                                          n.key, default_open(n))})
                         walk(n.children)
             walk((d.tree or resolve.session_tree(d)) if d is not None else [])
         else:
@@ -1402,6 +1538,9 @@ class App:
                 self.overlay = ("explain " + row["node"].title, node_lines(
                     row["node"], self.home) + ["", CLOSE_TEXT])
                 return
+            elif row["kind"] == "group":
+                self.overlay = group_overlay(row)
+                return
         if name is None:
             self.status = "select a plugin or skill in the right pane to explain"
             return
@@ -1411,7 +1550,7 @@ class App:
         if row["kind"] == "sskill" and row.get("reason"):
             status = "Session: " + row["reason"]
         elif row["kind"] == "skill":
-            status = skill_status_text(row["skill"]).strip()
+            status = skill_status_text(row["skill"], ex.summary)
         elif row["kind"] == "plugin":
             st = row["state"]
             status = resolve._plugin_summary(st, self._is_home(d))
@@ -1482,8 +1621,10 @@ class App:
             ver = unk(s.version, False) or resolve.version_text(s.version)
             if cur:
                 ver += "; " + resolve.VERSION_NOTE % cur
+            name = session_name(s)
             return "%s (%s, %s). %s%s Version %s, tmux %s." % (
-                s.short_id, unk(s.kind, False) or s.kind, unk(s.state, False) or s.state,
+                "%s / %s" % (name, s.short_id) if name else s.short_id,
+                unk(s.kind, False) or s.kind, unk(s.state, False) or s.state,
                 nc + " " if nc else "", mcp, ver,
                 unk(s.tmux, False) or s.tmux)
         badge = next((x["text"].strip() for x in self.items[self.left_sel + 1:
@@ -1516,7 +1657,9 @@ class App:
             s = it["session"]
             ver = unk(s.version)
             ver = "ver " + ver if ver is not None else "v" + resolve.version_text(s.version)
-            head = "session %s %s tmux %s" % (s.short_id, ver, unk(s.tmux) or s.tmux)
+            name = session_name(s)
+            label = "%s (%s)" % (name, s.short_id) if name else s.short_id
+            head = "session %s %s tmux %s" % (label, ver, unk(s.tmux) or s.tmux)
             title = "%s  %s" % (head, short_path(
                 s.cwd, self.home, max(4, width - dwidth(search) - dwidth(head) - 6)))
         else:
@@ -1524,7 +1667,12 @@ class App:
                                max(4, width - dwidth(search) - 3))
             if self._is_home(it["project"].path):
                 title += "  (home: project = user)"
-        sw = min(dwidth(search), max(0, width // 2))
+        # While typing, the query may take most of the title, and a long one
+        # loses its start rather than its end and the cursor.
+        sw = min(dwidth(search), max(0, width - 12 if self.searching else width // 2))
+        if self.query and dwidth(search) > sw:
+            search = _tail_fit("/ search: …", self.query + ("_" if self.searching else ""),
+                               sw)
         return fit(" " + fit(title, width - sw - 2).rstrip(), width - sw) + fit(search, sw)
 
     def right_summary(self, width):
@@ -1549,6 +1697,7 @@ class App:
     def render(self, height, width):
         """Return exactly height strings, each at most width columns."""
         self._sync()
+        self._apply_restore()
         self.too_small = width < MIN_W or height < MIN_H
         if self.too_small:
             msg = ["cck: terminal too small", "need %dx%d, have %dx%d" % (
@@ -1561,6 +1710,8 @@ class App:
         H, V = "─", "│"
         title = "┌ cck "
         busy = getattr(self.loader, "busy", list)()
+        if self.status == RELOADING and not busy:
+            self.status = "reloaded"
         if busy:
             spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
             title += "%s loading %s " % (spin, ", ".join(busy))

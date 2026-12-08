@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
 from helpers import Base, ResolveTestBase, explained, run, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
+from cck import cli, resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
 
@@ -420,6 +420,25 @@ class ShadowedNameTest(Base):
         self.assertNotIn("Shadowed", app.detail_text(400))
         self.assertIn("Shadowed: a user skill of the same name takes precedence",
                       explained(app))
+
+    def test_shadowed_with_an_override(self):
+        # skillOverrides "on" does not make a shadowed command load: the CLI
+        # gives both, the TUI row says shadowed rather than "on".
+        self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
+                            skillOverrides={"dup": "on"})
+        self.changed()
+        groups = resolve.extra_skill_groups(None, self.server)
+        cmd = [s for s in groups[resolve.GROUP_SOURCES.index(M.LAYER_USER_COMMANDS)]
+               if s.name == "dup"][0]
+        self.assertEqual(resolve.skill_label_parts(cmd),
+                         [(resolve.LABEL_OVERRIDE, "on"),
+                          (resolve.LABEL_SHADOWED, M.LAYER_SKILLS)])
+        self.assertEqual(cli._skill_label(cmd), "dup (on) (shadowed by user skill)")
+        self.assertIn("shadowed", tui.skill_row_text(cmd, 100))
+        self.assertNotIn(" on ", tui.skill_row_text(cmd, 100))
+        # a hiding override still shows (the skill is off either way)
+        cmd.override = "off"
+        self.assertIn(" off ", tui.skill_row_text(cmd, 100))
 
 
 if __name__ == "__main__":

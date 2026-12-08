@@ -114,22 +114,34 @@ class RenderTest(Base):
         text = "\n".join(app.render(24, 60))
         self.assertIn("intentional", text)   # wrapped, not cut
 
+    def test_fold_state_per_session(self):
+        # Opening Bundled (or z) in one session leaves the others' first page.
+        app = self.app_at(F.SID_HOME)
+        self.select(app, "group:bundled")
+        app.handle_key("enter")
+        self.assertTrue(self.select(app, "group:bundled")["open"])
+        select_item(app, "session", lambda it: it["session"].session_id == F.SID_BG)
+        bg = {r["key"]: r for r in app.right_rows(80) if r["kind"] == "snode"}
+        self.assertFalse(bg["group:bundled"]["open"])
+        select_item(app, "session", lambda it: it["session"].session_id == F.SID_HOME)
+        self.assertTrue(self.select(app, "group:bundled")["open"])   # kept
+
     def test_keys(self):
         app = self.app_at(F.SID_HOME)
         sp = "plugin:" + F.SUPERPOWERS
         self.select(app, sp)
         app.handle_key("right")
-        self.assertTrue(app.open[sp])
+        self.assertTrue(app.session_open()[sp])
         app.handle_key("down")
         self.assertEqual(app.selected_row()["parent"], sp)
         app.handle_key("left")                  # on a skill: up to its plugin
         self.assertEqual(app.selected_row()["key"], sp)
         app.handle_key("left")
-        self.assertFalse(app.open[sp])
+        self.assertFalse(app.session_open()[sp])
         app.handle_key(" ")
-        self.assertTrue(app.open[sp])
+        self.assertTrue(app.session_open()[sp])
         app.handle_key("enter")
-        self.assertFalse(app.open[sp])
+        self.assertFalse(app.session_open()[sp])
         app.handle_key("z")                     # something closed: open all
         self.assertTrue(all(r["open"] for r in app.right_rows(80) if r["kind"] == "snode"))
         self.assertEqual(app.selected_row()["key"], sp)

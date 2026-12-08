@@ -22,7 +22,9 @@ from cck import model as M  # noqa: E402
 W, H = 80, 24
 
 
-class AppRenderTest(unittest.TestCase):
+class SharedHomeApp:
+    """One fake HOME per class (read-only use) and a fresh App per test."""
+
     @classmethod
     def setUpClass(cls):
         cls.fx = F.build()
@@ -32,11 +34,11 @@ class AppRenderTest(unittest.TestCase):
         cls.fx.cleanup()
 
     def setUp(self):
-        self.env = self.fx.patched()
-        self.env.__enter__()
-        self.addCleanup(self.env.__exit__, None, None, None)
+        self.enterContext(self.fx.patched())
         self.app = tui.App(self.fx.home)
 
+
+class AppRenderTest(SharedHomeApp, unittest.TestCase):
     def check(self, lines, h=H, w=W):
         self.assertEqual(len(lines), h)
         for ln in lines:
@@ -134,22 +136,8 @@ class AppRenderTest(unittest.TestCase):
         self.check(self.app.render(H, W))
 
 
-class LiveTmuxRegressionTest(unittest.TestCase):
+class LiveTmuxRegressionTest(SharedHomeApp, unittest.TestCase):
     """Render bugs found by driving the real TUI in tmux (80x24, 60x14, 120x40)."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.fx = F.build()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.fx.cleanup()
-
-    def setUp(self):
-        self.env = self.fx.patched()
-        self.env.__enter__()
-        self.addCleanup(self.env.__exit__, None, None, None)
-        self.app = tui.App(self.fx.home)
 
     def check(self, lines, h=H, w=W):
         self.assertEqual(len(lines), h)
@@ -163,6 +151,50 @@ class LiveTmuxRegressionTest(unittest.TestCase):
         while a.current() is None or a.current()["kind"] != "session" or \
                 a.current()["session"].session_id != sid:
             a.handle_key("down")
+
+    def test_session_name_in_header_and_description(self):
+        # The left pane labels it ubuntu-77: the header and the description
+        # bar name it too, next to the id.
+        self.goto_session(F.SID_HOME)
+        a = self.app
+        self.assertIn("session ubuntu-77 (7a1c0de2) v", a.right_title(120))
+        self.assertTrue(a.detail_text(400).startswith("ubuntu-77 / 7a1c0de2 ("),
+                        a.detail_text(400))
+        # a background session has no name in the left pane: id only
+        select_item(a, "session", lambda it: it["session"].session_id == F.SID_BG)
+        self.assertIn("session dd3e603b v", a.right_title(120))
+
+    def test_search_shows_the_end_of_a_long_query(self):
+        a = self.app
+        a.handle_key("/")
+        for ch in "superpowers writing plans brainstorming":
+            a.handle_key(ch)
+        title = a.right_title(56)
+        self.assertEqual(tui.dwidth(title), 56)
+        self.assertTrue(title.rstrip().endswith("brainstorming_"), title)
+        self.assertIn("/ search: …", title)
+        a.handle_key("enter")   # done typing: half the width, still the end
+        self.assertTrue(a.right_title(56).rstrip().endswith("brainstorming"))
+
+    def test_overview_fold_marks_and_group_explain(self):
+        a = self.app
+        a.focus = "right"
+        rows = a.right_rows(W)
+        plug = next(r for r in rows if r["kind"] == "plugin")
+        self.assertTrue(plug["text"].startswith(tui.CLOSED_MARK + "["), plug["text"])
+        i = next(i for i, r in enumerate(rows) if r["kind"] == "group"
+                 and r["key"] == "group:" + M.LAYER_ACCOUNT)
+        self.assertIn(tui.CLOSED_MARK + " account skills", rows[i]["text"])
+        a.right_sel = i
+        a.handle_key("enter")
+        row = a.right_rows(W)[i]
+        self.assertIn(tui.OPEN_MARK + " account skills", row["text"])
+        a.handle_key("e")
+        self.assertIsNotNone(a.overlay)
+        text = " ".join(a.overlay[1])
+        self.assertIn(tui.GROUP_TEXT[M.LAYER_ACCOUNT], text)
+        self.assertIn("2 skills: anthropic-skills:docs", text)
+        self.assertNotIn("select a plugin or skill", a.status)
 
     def test_help_scrolls_to_the_end(self):
         # Help was cut off at 80x24: "q quit" and the marks were unreachable.

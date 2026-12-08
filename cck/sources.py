@@ -73,24 +73,31 @@ def _same_path(a, b):
 MAX_FILE_BYTES = 64 * 1024 * 1024   # larger config/text files are not read
 
 
+def _open_checked(path, mode, max_bytes=None, exc=OSError, **kw):
+    """File object for path if it is a regular file (of at most max_bytes,
+    when given); otherwise raise exc. Opened non-blocking so a FIFO does
+    not hang, then switched to blocking."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (
+                max_bytes is not None and st.st_size > max_bytes):
+            raise exc("not a regular file of acceptable size: %s" % path)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        return os.fdopen(fd, mode, **kw)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _open_regular(path, **kw):
     """Text file object for a regular file of at most MAX_FILE_BYTES.
 
     Opened non-blocking so a FIFO does not hang; a device (a symlink to
     /dev/zero), FIFO, directory or oversized file raises ValueError. Raises
     FileNotFoundError / OSError like open()."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
-            raise ValueError("not a regular file of acceptable size: %s" % path)
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(fd, True)
-        f = os.fdopen(fd, encoding="utf-8", **kw)
-    except BaseException:
-        os.close(fd)
-        raise
-    return f
+    return _open_checked(path, "r", MAX_FILE_BYTES, ValueError, encoding="utf-8", **kw)
 
 
 def read_json(path):
@@ -209,9 +216,11 @@ def run_claude(args, cwd=None, timeout=None):
 RUN_GLOBAL, RUN_LOCAL = "global", "local"
 
 
-# claude processes still running, so the UI can stop them when it quits
-# (it does not wait for its loading threads, which enforce the timeouts).
-_running = set()
+# claude processes still running -> the _list_gen they started under, so
+# the UI can stop them when it quits (it does not wait for its loading
+# threads, which enforce the timeouts) and a reload can stop the ones
+# whose results it will discard.
+_running = {}
 _running_lock = threading.Lock()
 
 
@@ -226,6 +235,11 @@ def stop_running():
     with _running_lock:
         _stopping = True
         procs = list(_running)
+    _term_groups(procs)
+
+
+def _term_groups(procs):
+    """SIGTERM the process group of each proc not yet reaped."""
     for proc in procs:
         if proc.returncode is not None:
             continue   # already reaped
@@ -243,6 +257,7 @@ def _run_claude(args, cwd=None, timeout=None):
     exe = claude_bin()
     if _stopping:
         return UNKNOWN, RUN_GLOBAL
+    gen = _list_gen
     try:
         # Own session (process group), so that on a timeout the whole group,
         # including anything claude started, is killed rather than left
@@ -258,8 +273,8 @@ def _run_claude(args, cwd=None, timeout=None):
     except (ValueError, subprocess.SubprocessError):
         return UNKNOWN, RUN_GLOBAL
     with _running_lock:
-        _running.add(proc)
-        if _stopping:   # stop_running ran while this one started
+        _running[proc] = gen
+        if _stopping or gen != _list_gen:   # stopped or reloaded while it started
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
@@ -272,9 +287,14 @@ def _run_claude(args, cwd=None, timeout=None):
     except (OSError, ValueError, subprocess.SubprocessError):
         _kill_group(proc)
         return UNKNOWN, RUN_GLOBAL
+    except BaseException:
+        # KeyboardInterrupt in the main thread: the finally below drops proc
+        # from _running, so stop_running() would no longer see it.
+        _term_groups([proc])
+        raise
     finally:
         with _running_lock:
-            _running.discard(proc)
+            _running.pop(proc, None)
     if proc.returncode != 0:
         return UNKNOWN, RUN_LOCAL
     return out, None
@@ -459,7 +479,7 @@ def _write_cache(path, text):
 
 _details_memo = {}     # (home, bin, name, version) -> PluginDetails | UNKNOWN
 _details_spent = {}    # (home, bin) -> seconds spent on failed details calls
-_details_inflight = {}  # details memo key -> Event set when the call in progress ends
+_details_inflight = {}  # (details memo key, gen) -> Event set when the call in progress ends
 _list_failed = set()   # (home, bin) or (home, bin, cwd) whose "plugin list" failed
 _list_memo = {}        # (home, bin, cwd) -> parsed "plugin list" JSON
 _list_lock = threading.Lock()      # one "plugin list" call at a time
@@ -481,8 +501,14 @@ def reset_memo():
     # they do not wait for it either. The generation keeps its result out
     # of the memo.
     global _list_gen, _list_lock
-    _list_gen += 1
+    with _running_lock:
+        _list_gen += 1
+        old = [p for p, g in _running.items() if g != _list_gen]
     _list_lock = threading.Lock()
+    # Their results are discarded, so end them now rather than at their
+    # timeout (repeated reloads would otherwise pile up claude processes).
+    # The waiting threads get UNKNOWN, as for any failure.
+    _term_groups(old)
     _list_failed.clear()
     _list_memo.clear()
     _listing_memo.clear()
@@ -546,22 +572,26 @@ def plugin_details(name, version=None, builtin=None):
     with _details_lock:
         if _details_spent.get(run, 0.0) >= DETAILS_BUDGET:
             return UNKNOWN   # earlier calls kept failing; do not stall the UI
-        busy = _details_inflight.get(key)
+        # Per generation: a call from before a reload is stopped by it, so
+        # a later caller must not wait for that one.
+        gen = _list_gen
+        ikey = key + (gen,)
+        busy = _details_inflight.get(ikey)
         if busy is None:
-            _details_inflight[key] = threading.Event()
+            _details_inflight[ikey] = threading.Event()
     if busy is not None:
         # Another thread is running the same call: wait for its result.
         busy.wait()
         found, value = _details_cached(name, version, builtin)
         return value if found else UNKNOWN
     try:
-        return _run_details(run, bare, cver, key)
+        return _run_details(run, bare, cver, key, gen)
     finally:
         with _details_lock:
-            _details_inflight.pop(key).set()
+            _details_inflight.pop(ikey).set()
 
 
-def _run_details(run, name, version, key):
+def _run_details(run, name, version, key, gen):
     start = time.monotonic()
     try:
         text = run_claude(["plugin", "details", name],
@@ -569,6 +599,8 @@ def _run_details(run, name, version, key):
     except ValueError:
         text = UNKNOWN
     parsed = UNKNOWN if text is UNKNOWN else parse_plugin_details(name, text)
+    if gen != _list_gen:
+        return parsed   # reloaded meanwhile (and probably stopped by it): forget
     if parsed is UNKNOWN:
         with _details_lock:
             _details_spent[run] = _details_spent.get(run, 0.0) + time.monotonic() - start
@@ -1074,16 +1106,7 @@ def _open_transcript(path):
 
     Opened non-blocking like _open_regular, so a FIFO does not hang; a
     FIFO, device (a symlink to /dev/zero) or directory raises OSError."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("not a regular file: %s" % path)
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(fd, True)
-        return os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
+    return _open_checked(path, "rb")
 
 
 def _attachments(path, kind, with_record=False):
@@ -1278,17 +1301,14 @@ def _version_key(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def _nearest_installed(version):
-    """(path, version) of the installed version closest to version: the
-    smallest one >= it, else the largest one below it; None if none."""
-    want = _version_key(version)
-    if want is None:
-        return None
+def _installed_versions():
+    """Sorted [(key, name, path)] of the Claude Code executables in
+    versions_dir()."""
     d = versions_dir()
     try:
         names = os.listdir(d)
     except OSError:
-        return None
+        return []
     have = []
     for n in names:
         k = _version_key(n)
@@ -1297,9 +1317,19 @@ def _nearest_installed(version):
         p = os.path.join(d, n)
         if os.path.isfile(p):
             have.append((k, n, p))
+    have.sort()
+    return have
+
+
+def _nearest_installed(version):
+    """(path, version) of the installed version closest to version: the
+    smallest one >= it, else the largest one below it; None if none."""
+    want = _version_key(version)
+    if want is None:
+        return None
+    have = _installed_versions()
     if not have:
         return None
-    have.sort()
     above = [h for h in have if h[0] >= want]
     k, n, p = above[0] if above else have[-1]
     return p, n
@@ -1309,18 +1339,9 @@ def current_version():
     """The Claude Code version a new session would run: the newest version
     in ~/.local/share/claude/versions/, else the version of the resolved
     "claude" on PATH (when it lives in a versions directory); UNKNOWN."""
-    try:
-        names = os.listdir(versions_dir())
-    except OSError:
-        names = []
-    have = []
-    for n in names:
-        k = _version_key(n)
-        if k is not None and _SAFE_VERSION.match(n) and \
-                os.path.isfile(os.path.join(versions_dir(), n)):
-            have.append((k, n))
+    have = _installed_versions()
     if have:
-        return max(have)[1]
+        return have[-1][1]
     exe, ver = claude_executable(None)
     return ver if exe else UNKNOWN
 

@@ -62,9 +62,7 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         sources.reset_memo()
-        self.ctx = F.fake_env()
-        self.fx = self.ctx.__enter__()
-        self.addCleanup(self.ctx.__exit__, None, None, None)
+        self.fx = self.enterContext(F.fake_env())
         self.addCleanup(sources.reset_memo)
         self.home = self.fx.home
         self.server = self.fx.projects["server"]
@@ -281,9 +279,7 @@ class ResolveTestBase(unittest.TestCase):
         saved = resolve.sources
         resolve.sources = self.fake
         self.addCleanup(setattr, resolve, "sources", saved)
-        ctx = self.fx.patched()
-        ctx.__enter__()
-        self.addCleanup(ctx.__exit__, None, None, None)
+        self.enterContext(self.fx.patched())
 
     def tearDown(self):
         self.assertEqual(self.before, self.fx.snapshot())

@@ -8,12 +8,14 @@
 
 import ast
 import copy
+import io
 import json
 import os
 import re
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -82,9 +84,7 @@ class BrokenSourcesTest(unittest.TestCase):
     """Each missing or corrupt source yields "unknown", never a crash."""
 
     def setUp(self):
-        self.ctx = F.fake_env()
-        self.fx = self.ctx.__enter__()
-        self.addCleanup(self.ctx.__exit__, None, None, None)
+        self.fx = self.enterContext(F.fake_env())
         self.server = self.fx.projects["server"]
 
     def write(self, rel, text):
@@ -97,8 +97,10 @@ class BrokenSourcesTest(unittest.TestCase):
 
     def smoke_all(self):
         for argv in all_commands(self.fx):
-            code, _ = run(argv)
-            self.assertIn(code, (0, 1), argv)
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                code, _ = run(argv)
+            # a --dir that does not exist is refused (exit 2)
+            self.assertIn(code, (2,) if self.fx.missing_project in argv else (0, 1), argv)
         drive_tui(self.fx)
 
     def test_corrupt_user_settings(self):

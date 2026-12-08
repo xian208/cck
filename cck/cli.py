@@ -30,31 +30,26 @@ def _width():
 GROUP_KEYS = ("user", "project", "user_commands", "project_commands", "account", "bundled")
 
 
+_LABEL_FORMAT = {
+    resolve.LABEL_BUNDLED_UNKNOWN: lambda v: "disableBundledSkills unknown",
+    resolve.LABEL_BUNDLED_OFF: lambda v: "off: disableBundledSkills in %s" % v,
+    resolve.LABEL_OVERRIDE: lambda v: v,
+    resolve.LABEL_IGNORED: lambda v: "ignored %s" % v,
+    resolve.LABEL_SHADOWED: lambda v: "shadowed by %s" % resolve.shadow_text(v),
+    resolve.LABEL_SEEN: lambda v: "seen in %s" % resolve.seen_text(v),
+}
+
+
 def _skill_label(s):
-    """'name', 'name (off)' with the skillOverrides value in effect, or
-    'name (ignored off)' for a value set but ignored (plugin skills); then
-    the bundled-skill and shadowing marks."""
-    off = getattr(s, "off_by", None)
-    hidden = s.override in ("off", "user-invocable-only")
-    if off is UNKNOWN and not hidden:
-        text = "%s (disableBundledSkills unknown)" % s.name
-    elif off and not hidden:
-        text = "%s (off: disableBundledSkills in %s)" % (s.name, off)
-    elif isinstance(s.override, str):
-        text = "%s (%s)" % (s.name, s.override)
-    elif isinstance(getattr(s, "override_ignored", None), str):
-        text = "%s (ignored %s)" % (s.name, s.override_ignored)
-    else:
-        text = s.name
-    if getattr(s, "shadowed_by", None):
-        text += " (shadowed by %s)" % resolve.shadow_text(s.shadowed_by)
-    if getattr(s, "seen_in", None):
-        text += " (seen in %s)" % resolve.seen_text(s.seen_in)
-    return text
+    """'name', then each of resolve.skill_label_parts in parentheses:
+    'name (off)', 'name (ignored off)', 'name (shadowed by user skill)',
+    'name (off: disableBundledSkills in local) (seen in 2.1.317, ~/x)'."""
+    return s.name + "".join(" (%s)" % _LABEL_FORMAT[k](v)
+                            for k, v in resolve.skill_label_parts(s))
 
 
 SEARCH_LEGEND = ("skill: name (skillOverrides value) [uses: Nx = used N times, "
-                 "unk = unknown]")
+                 "none = no skillUsage entry, unk = unknown]")
 
 
 def group_lines(groups, width):
@@ -80,15 +75,20 @@ def cmd_overview(args, out):
     ov = resolve.overview(args.dir)
     warm.join()
     groups = resolve.extra_skill_groups(ov.states, ov.dir)
+    stale = resolve.stale_indexes(ov.states)
     if args.json:
         data = resolve.to_json(ov)
         data["skill_groups"] = {k: resolve.to_json(g) for k, g in zip(GROUP_KEYS, groups)}
+        data["stale_indexes"] = [{"marketplace": m, "days": n} for m, n in stale]
         json.dump(data, out, indent=2, ensure_ascii=False)
         out.write("\n")
         return 0
     w = _width()
-    out.write("%s\n%s\n%s\n" % (tui.short_path(ov.dir, sources.home()), ov.summary,
-                                tui.plugin_header(w).rstrip()))
+    # No description bar here: say which "latest" values come from an old index.
+    out.write("%s\n%s\n" % (tui.short_path(ov.dir, sources.home()), ov.summary))
+    if stale:
+        out.write(resolve.stale_text(stale) + "\n")
+    out.write(tui.plugin_header(w).rstrip() + "\n")
     for st in ov.states:
         out.write(tui.plugin_row_text(st, w).rstrip() + "\n")
     extra = group_lines(groups, w)
@@ -123,6 +123,7 @@ def cmd_sessions(args, out):
             tui.fmt_state(s.state), ver,
             tui.unk(s.tmux) or str(s.tmux), tui.fmt_pending(s.pending),
             tui.short_path(s.cwd, home)))
+        out.write("  %s\n" % tui.mcp_text(d))   # as in the TUI description bar
         for line in tree_lines(d, home, _width()):
             out.write(line + "\n")
     if behind:
@@ -222,21 +223,24 @@ def cmd_search(args, out):
         out.write("no plugin or skill matches %r %s\n" % (args.query,
                                                          tui.BUNDLED_SEARCH_NOTE))
         return 0
+    w = _width()
     for h in hits:
         if h.state is not None:
             p = h.state.plugin
             out.write("%s %s  src: %s\n" % (tui.fmt_mark(h.state.mark), p.id,
                                             tui.fmt_src(h.state.src)))
             if p.description:
-                out.write("      %s\n" % tui.fit(p.description, 74).rstrip())
+                out.write("      %s\n" % tui.fit(p.description, w - 6).rstrip())
             if p.mcp_servers:
                 out.write("      MCP servers: %s\n" % ", ".join(p.mcp_servers))
         else:
             src = h.skills[0].source if h.skills else ""
             out.write("    (%s)\n" % tui._group_title(src))
         for s in h.skills:
-            out.write("      %s [%s]: %s\n" % (_skill_label(s), tui.fmt_count(s.usage),
-                                             tui.fit(s.description, 70).rstrip()))
+            head = "      %s [%s]: " % (_skill_label(s), tui.fmt_count(s.usage))
+            # The rest of the line, but at least 30 columns of description.
+            dw = max(30, w - tui.dwidth(tui.clean(head)))
+            out.write(head + tui.fit(s.description, dw).rstrip() + "\n")
     home = resolve._is_home(resolve._norm(args.dir))
     out.write("\n%s\n%s\n%s\n" % (tui.LEGEND_HOME if home else tui.LEGEND_PLUGINS,
                                    tui.LEGEND_SRC, SEARCH_LEGEND))
@@ -298,6 +302,11 @@ def main(argv=None, out=None):
     if not getattr(args, "json", False):
         out = CleanWriter(out)
     args.dir = args.dir or os.getcwd()
+    if not os.path.isdir(args.dir):
+        # A typo would otherwise look like a project with no project or
+        # local settings.
+        sys.stderr.write("cck: no such directory: %s\n" % tui.clean(args.dir))
+        return 2
     if args.cmd is None:
         if not sys.stdout.isatty():
             sys.stderr.write("cck: the interactive UI needs a terminal; "
@@ -308,3 +317,9 @@ def main(argv=None, out=None):
         return COMMANDS[args.cmd](args, out)
     except BrokenPipeError:
         return 0
+    except KeyboardInterrupt:
+        # claude runs in its own session, so the terminal's SIGINT did not
+        # reach it, and no thread is left to enforce its timeout.
+        sources.stop_running()
+        sys.stderr.write("cck: interrupted\n")
+        return 130

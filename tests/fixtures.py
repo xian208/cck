@@ -268,7 +268,7 @@ with open(DATA, encoding="utf-8") as f:
     d = json.load(f)
 argv = sys.argv[1:]
 with open(d["log"], "a", encoding="utf-8") as f:
-    f.write(json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n")
+    f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
 delay = os.environ.get("FAKE_CLAUDE_DETAILS_DELAY")
 if delay and argv[:2] == ["plugin", "details"]:
     time.sleep(float(delay))

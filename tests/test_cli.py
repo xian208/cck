@@ -5,9 +5,12 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,16 +31,14 @@ class CliTest(unittest.TestCase):
         cls.fx.cleanup()
 
     def setUp(self):
-        self.env = self.fx.patched()
-        self.env.__enter__()
-        self.addCleanup(self.env.__exit__, None, None, None)
+        self.enterContext(self.fx.patched())
 
     def test_overview_json(self):
         code, text = run(["overview", "--dir", self.server, "--json"])
         self.assertEqual(code, 0)
         d = json.loads(text)
         self.assertEqual(set(d), {"dir", "is_home", "states", "summary", "plugin_list_ok",
-                                  "skill_groups"})
+                                  "skill_groups", "stale_indexes"})
         self.assertIs(d["plugin_list_ok"], True)
         self.assertEqual(d["dir"], self.server)
         self.assertFalse(d["is_home"])
@@ -154,6 +155,57 @@ class CliTest(unittest.TestCase):
                            text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs a terminal", r.stderr)
+
+    def test_missing_dir(self):
+        missing = os.path.join(self.fx.home, "no-such-dir")
+        for argv in (["overview", "--dir", missing], ["--dir", missing, "search", "x"],
+                     ["explain", "superpowers", "--dir", missing]):
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                code, text = run(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(text, "")
+            self.assertIn("cck: no such directory: " + missing, err.getvalue())
+
+    def test_ctrl_c_stops_claude(self):
+        # claude runs in its own session, so SIGINT reaches only cck: cck
+        # must stop it, not leave it running under init, and not print a
+        # traceback.
+        before = len(self.fx.argv_calls())
+        env = dict(os.environ, **self.fx.env(), FAKE_CLAUDE_MODE="timeout")
+        proc = subprocess.Popen([os.path.join(ROOT, "bin", "cck"), "sessions"], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 20
+        while len(self.fx.argv_calls()) == before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 130, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("cck: interrupted", err)
+        pids = [c["pid"] for c in self.fx.argv_calls()[before:]]
+        self.assertTrue(pids)
+        deadline = time.monotonic() + 5
+        alive = pids
+        while alive and time.monotonic() < deadline:
+            alive = [p for p in alive if _alive(p)]
+            time.sleep(0.05)
+        self.assertEqual(alive, [], (self.fx.argv_calls()[before:], err))
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:   # a zombie is not running
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 # --dir before the subcommand is used
@@ -301,7 +353,11 @@ class CliTreeTest(Base):
         lines = run(["sessions"])[1].splitlines()
         i = next(k for k, ln in enumerate(lines) if ln.startswith(F.SID_HOME[:8]))
         block = lines[i + 1:]
-        self.assertEqual(block[0], "  NEEDS ATTENTION (4)")
+        # MCP state, worded as in the TUI description bar
+        self.assertEqual(block[0], "  MCP: none pending or failed.")
+        self.assertEqual(block[1], "  NEEDS ATTENTION (4)")
+        j = next(k for k, ln in enumerate(lines) if ln.startswith(F.SID_BG[:8]))
+        self.assertTrue(lines[j + 1].startswith("  MCP"), lines[j + 1])
         self.assertIn("  Plugins  5/7 loaded  +2", block)
         self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1", block)
         self.assertIn("  Your skills & commands  1/1 loaded", block)

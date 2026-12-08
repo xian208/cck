@@ -216,7 +216,32 @@ class StopRunningTest(Base):
         self.assertFalse(t.is_alive())
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(out, [M.UNKNOWN])
-        self.assertEqual(sources._running, set())
+        self.assertFalse(sources._running)
+
+    def test_reload_stops_the_old_generation(self):
+        # r while claude is slow: the old call's result is discarded, so
+        # it is stopped now instead of running until its timeout.
+        out = []
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_DETAILS_DELAY": "30"}):
+            t = threading.Thread(target=lambda: out.append(
+                sources.plugin_details("superpowers", "7.0.2")))
+            start = time.monotonic()
+            t.start()
+            while not sources._running and time.monotonic() - start < 5:
+                time.sleep(0.01)
+            self.assertTrue(sources._running)
+            pid = next(iter(sources._running)).pid
+            sources.reset_memo()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(out, [M.UNKNOWN])
+        self.assertFalse(sources._running)
+        self.assertFalse(sources._stopping)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        # the stopped call's failure is not remembered by the new generation
+        self.assertIsNot(sources.plugin_details("superpowers", "7.0.2"), M.UNKNOWN)
 
     def test_no_claude_starts_after_stop_running(self):
         # A loading thread whose call was stopped goes on to its next one
@@ -241,7 +266,7 @@ class StopRunningTest(Base):
             out, how = sources._run_claude(["30"])
         self.assertLess(time.monotonic() - start, 5)
         self.assertIs(out, M.UNKNOWN)
-        self.assertEqual(sources._running, set())
+        self.assertFalse(sources._running)
 
 
 # one failed plugin list stops the others for this run

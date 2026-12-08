@@ -87,19 +87,12 @@ class MarksTest(ResolveTestBase):
         json.dumps(resolve.to_json(ov))
 
 
-class IntegrationTest(unittest.TestCase):
-    """Real cck.sources against the fake HOME and fake claude."""
-
-    def setUp(self):
-        self.fx = F.build()
-        self.addCleanup(self.fx.cleanup)
-        ctx = self.fx.patched()
-        ctx.__enter__()
-        self.addCleanup(ctx.__exit__, None, None, None)
-        self.assertIs(resolve.sources, sources)
+class IntegrationTest(Base):
+    """Real cck.sources against the fake HOME and fake claude (Base checks
+    that HOME is unchanged)."""
 
     def test_marks_sessions_readonly(self):
-        before = self.fx.snapshot()
+        self.assertIs(resolve.sources, sources)
         for key, expected in F.EXPECTED_MARKS.items():
             states = {st.plugin.id: st for st in resolve.plugin_states(self.fx.projects[key])}
             for pid, (mark, src) in expected.items():
@@ -109,7 +102,6 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(set(ss), {F.SID_HOME, F.SID_BG})
         self.assertEqual(ss[F.SID_HOME].pending, {"+": 2, "-": 1, "?": 0})
         self.assertEqual(ss[F.SID_BG].pending, {"+": 0, "-": 2, "?": 0})
-        self.assertEqual(before, self.fx.snapshot())
         self.assertTrue(os.listdir(self.fx.path(".cache", "cck", "bundled")))
         allowed = [["plugin", "list", "--json"], ["agents", "--json"]]
         for call in self.fx.argv_calls():
@@ -195,7 +187,7 @@ class NotInstalledTest(Base):
                          "ghost-plugin: on by user settings, but not installed.")
         rows = [r["text"] for r in tui.overview_rows(resolve.overview(self.server), set(), 80)
                 if r["kind"] == "plugin"]
-        self.assertTrue(any(t.startswith(" [!] ghost-plugin") for t in rows), rows)
+        self.assertTrue(any(t[1:].startswith("[!] ghost-plugin") for t in rows), rows)
 
     def test_off_here_but_not_installed(self):
         self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
@@ -452,7 +444,8 @@ class SkillUsageTest(Base):
         sp = [st for st in ov.states if st.plugin.id == F.SUPERPOWERS][0]
         by = {s.name: s for s in sp.skills}
         self.assertEqual(by["superpowers:brainstorming"].usage.count, 1)
-        self.assertIs(by["superpowers:writing-plans"].usage.count, M.UNKNOWN)
+        # skillUsage was read but has no entry: none recorded, not unknown
+        self.assertIs(by["superpowers:writing-plans"].usage.count, M.NONE_RECORDED)
         synced = resolve.extra_skill_groups()[resolve.GROUP_SOURCES.index(M.LAYER_ACCOUNT)]
         self.assertEqual({s.name: s.usage.count for s in synced}["anthropic-skills:docs"], 1)
 

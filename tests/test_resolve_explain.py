@@ -1,15 +1,17 @@
 """explain and search: the deciding layer, notes for home, read-only
 plugins and aliases, leading "/", multi-word queries and search text."""
 
+import datetime
 import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, run  # noqa: E402
+from helpers import Base, ResolveTestBase, explained, run, run_json, select_item  # noqa: E402
 from cck import cli, resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -240,6 +242,86 @@ class SearchTextTest(Base):
         self.assertNotIn(tui.LEGEND_PLUGINS, text)
 
 
+# anthropic-skills is shown as a plugin-level node: explain knows it
+class SyncedGroupExplainTest(Base):
+    def test_cli(self):
+        code, text = run(["explain", "anthropic-skills", "--dir", self.server])
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("source is unknown", text)
+        self.assertIn("anthropic-skills: account-synced skills from claude.ai "
+                      "(~/.claude/skills/synced/%s), 2 skills, read-only in cck." % F.SYNC_ID,
+                      text)
+        self.assertIn("docs", text)
+        ex = resolve.explain("anthropic-skills", self.server)
+        self.assertEqual((ex.kind, ex.decided_by), ("group", M.LAYER_ACCOUNT))
+
+    def test_unreadable(self):
+        with mock.patch.object(resolve, "_synced_skills", lambda: M.UNKNOWN):
+            ex = resolve.explain("anthropic-skills", self.server)
+        self.assertIn("unknown", ex.summary)
+        self.assertIs(ex.effective, M.UNKNOWN)
+
+    def test_tui_session_node(self):
+        app = tui.App(self.home)
+        select_item(app, "session", lambda it: it["session"].session_id == F.SID_HOME)
+        app.focus = "right"
+        rows = app.right_rows(80)
+        key = "plugin:" + M.SYNCED_SKILL_PREFIX
+        app.right_sel = [i for i, r in enumerate(rows) if r.get("key") == key][0]
+        text = explained(app)
+        self.assertIn("account-synced skills from claude.ai", text)
+        self.assertNotIn("source is unknown", text)
+
+
+# skillUsage lists only skills that were used
+class SkillUsageNoneTest(Base):
+    def test_none_recorded(self):
+        ex = resolve.explain("superpowers:writing-plans", self.server)
+        self.assertIn("no use recorded in skillUsage", ex.summary)
+        self.assertNotIn("unknown times", ex.summary)
+        _, text = run(["search", "writing plans", "--dir", self.server])
+        self.assertIn("writing-plans (ignored off) [none]: ", text)
+        self.assertIn("none = no skillUsage entry", text)
+        self.assertIn("none: a skill with", "\n".join(tui.HELP_TEXT))
+        # unreadable ~/.claude.json: unknown, not none
+        with open(self.fx.path(".claude.json"), "w") as f:
+            f.write("{broken")
+        self.changed()
+        ex = resolve.explain("superpowers:writing-plans", self.server)
+        self.assertIn("used unknown times", ex.summary)
+
+
+# overview text names stale marketplace indexes (it has no description bar)
+class StaleIndexOverviewTest(Base):
+    def test_stale_line(self):
+        late = datetime.datetime(2027, 1, 30, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(resolve, "_now", lambda: late):
+            _, text = run(["overview", "--dir", self.server])
+            data = run_json(["overview", "--dir", self.server, "--json"])
+        lines = text.splitlines()
+        self.assertTrue(lines[2].startswith("stale marketplace index: %s (" % F.MKT), lines)
+        self.assertTrue(lines[3].startswith(" st "), lines)   # columns unchanged
+        self.assertEqual([x["marketplace"] for x in data["stale_indexes"]], [F.MKT])
+        early = datetime.datetime(2026, 12, 8, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(resolve, "_now", lambda: early):
+            _, text = run(["overview", "--dir", self.server])
+        self.assertNotIn("stale marketplace index", text)
+
+
+# cck search uses the terminal width
+class SearchWidthTest(Base):
+    def test_description_fills_the_width(self):
+        long = "word " * 40
+        F._skill_md(self.fx.path(".claude", "skills", "wide"), "wide", long.strip())
+        self.changed()
+        for cols in (80, 120):
+            with mock.patch.dict(os.environ, {"COLUMNS": str(cols)}):
+                _, text = run(["search", "wide", "--dir", self.server])
+            line = [ln for ln in text.splitlines() if ln.startswith("      wide")][0]
+            self.assertLessEqual(tui.dwidth(line), cols)
+            self.assertGreater(tui.dwidth(line), cols - 6)
+
+
 # built-in plugin skills get descriptions from the transcript
 class BuiltinDescriptionTest(Base):
     def test_search_shows_description(self):
@@ -252,7 +334,7 @@ class BuiltinDescriptionTest(Base):
         F._write_jsonl(self.fx.transcript(self.home, F.SID_HOME), [rec])
         self.changed()
         _, text = run(["search", "make a mod", "--dir", self.server])
-        self.assertIn("plugin-authoring [unk]: Make a mod for Claude.", text)
+        self.assertIn("plugin-authoring [none]: Make a mod for Claude.", text)
 
 
 if __name__ == "__main__":

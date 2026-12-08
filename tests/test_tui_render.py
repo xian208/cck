@@ -131,6 +131,16 @@ class SkillRowNameTest(unittest.TestCase):
         self.assertRegex(tui.skill_row_text(s, 53), r"brainstorming +on ")
 
 
+# a narrow plugin node drops its version instead of leaving a stub of it
+class ContainerTitleTest(unittest.TestCase):
+    def test_version_only_when_it_fits(self):
+        n = M.TreeNode(key="plugin:x", kind="plugin", title="frontend-design",
+                       mark=M.MARK_GLOBAL, version="1.1.1")
+        self.assertEqual(tui._container_title(n, 40, "/h"), "[G] frontend-design 1.1.1")
+        self.assertEqual(tui._container_title(n, 20, "/h"), "[G] frontend-design")
+        self.assertEqual(tui._container_title(n, 12, "/h"), "[G] frontend-design")
+
+
 # the session header adds up
 class SessionSummaryTest(Base):
     def test_split_adds_up(self):

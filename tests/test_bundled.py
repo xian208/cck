@@ -719,10 +719,37 @@ class BundledSeenElsewhereTest(Base):
         self.assertIn("simplify (seen in %s, ~" % F.CC_VERSION, text)
         _, text = run(["search", "simplify", "--dir", self.runner])
         self.assertIn("(seen in %s, ~" % F.CC_VERSION, text)
+        # runner has no transcript: no session ran there, so none "did not load" it
         ex = resolve.explain("simplify", self.runner)
-        self.assertIn("did not load it; it was seen in %s, ~" % F.CC_VERSION, ex.summary)
+        self.assertIn("No session has run in this directory yet; it was seen in %s, ~"
+                      % F.CC_VERSION, ex.summary)
+        self.assertNotIn("did not load", ex.summary)
         ex = resolve.explain("simplify", self.server)
         self.assertNotIn("seen in", ex.summary)
+
+    def test_wording_follows_the_reason(self):
+        t = self.fx.transcript(self.runner, "r1")
+        os.makedirs(os.path.dirname(t), exist_ok=True)
+        # a readable listing without simplify
+        F._write_jsonl(t, [F._skill_listing(["other-skill"], True, self.runner, "r1", 1)])
+        self.changed()
+        bundled = resolve.extra_skill_groups(None, self.runner)[-1]
+        s = [x for x in bundled if x.name == "simplify"][0]
+        self.assertEqual(s.seen_in["why"], resolve.SEEN_NOT_LOADED)
+        ex = resolve.explain("simplify", self.runner)
+        self.assertIn("The newest session in this directory did not load it; it was seen "
+                      "in %s, ~" % F.CC_VERSION, ex.summary)
+        # a transcript whose skill listing cannot be read
+        F._write_jsonl(t, [{"type": "user", "cwd": self.runner}])
+        self.changed()
+        self.assertIs(sources.loaded_skills(t), M.UNKNOWN)
+        s = [x for x in resolve.extra_skill_groups(None, self.runner)[-1]
+             if x.name == "simplify"][0]
+        self.assertEqual(s.seen_in["why"], resolve.SEEN_UNREADABLE)
+        self.assertIn("Whether the newest session here loaded it is unknown; it was seen in",
+                      resolve.explain("simplify", self.runner).summary)
+        # the TUI explain overlay uses the same sentence
+        self.assertIn(resolve.seen_sentence(s.seen_in), tui.skill_status_text(s))
 
     def test_tui_row_and_description(self):
         bundled = resolve.extra_skill_groups(None, self.runner)[-1]
@@ -736,7 +763,13 @@ class BundledSeenElsewhereTest(Base):
         app.right_sel = [i for i, r in enumerate(rows) if r["kind"] == "skill"
                          and r["skill"].name == "simplify"][0]
         self.assertNotIn("seen in", app.detail_text(400))
-        self.assertIn("did not load it; seen in %s" % F.CC_VERSION, explained(app))
+        text = explained(app)
+        sentence = "No session has run in this directory yet; it was seen in %s" % (
+            F.CC_VERSION)
+        # once: the status line leaves out what the explain summary says
+        self.assertEqual(text.count(sentence), 1, text)
+        self.assertEqual(text.count("used 1x"), 1, text)
+        self.assertNotIn("Used 1x", text)
 
 
 # disableBundledSkills
