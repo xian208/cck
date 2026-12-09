@@ -38,8 +38,11 @@ def all_commands(fx):
         cmds.append(["overview", "--dir", d])
         cmds.append(["explain", "superpowers", "--dir", d])
         cmds.append(["explain", "brainstorming", "--dir", d, "--json"])
+        cmds.append(["mcp", "--dir", d])
+        cmds.append(["mcp", "--dir", d, "--json"])
     cmds += [["sessions", "--json"], ["sessions"], ["search", "pdf", "--json"],
-             ["search", "superpowers", "--dir", server], ["explain", "nope"]]
+             ["search", "superpowers", "--dir", server], ["explain", "nope"],
+             ["disk"], ["disk", "--json", "--sort", "name"]]
     return cmds
 
 
@@ -252,12 +255,20 @@ class NoCjkTest(unittest.TestCase):
         with open(os.path.join(ROOT, "bin", "cck"), encoding="utf-8") as f:
             self.assertIsNone(CJK.search(f.read()))
 
+    def test_help_lists_every_write(self):
+        text = "\n".join(tui.HELP_TEXT)
+        for needle in ("What cck changes", "claude plugin", "~/.claude.json",
+                       "Disk usage", "~/.config/cck/profiles/", ".claude/settings.local.json",
+                       "/context runs", "~/.cache/cck/", "bridge-spawn", "remote-control",
+                       "  m  ", "  p  "):
+            self.assertIn(needle, text)
+        self.assertNotIn("two exceptions", text)
+
     def test_ui_strings_have_no_cjk(self):
         text = "\n".join(tui.HELP_TEXT + [tui.LEGEND_PLUGINS, tui.LEGEND_SESSION,
-                                          tui.KEYS_LINE, tui.SEARCH_KEYS_LINE,
-                                          tui.LEGEND_PLUGINS_SHORT, tui.LEGEND_PLUGINS_TINY,
-                                          tui.LEGEND_SESSION_SHORT,
-                                          tui.KEYS_LINE_SHORT, tui.SEARCH_KEYS_LINE_SHORT,
+                                          tui.SEARCH_KEYS_LINE, tui.SEARCH_KEYS_LINE_SHORT,
+                                          *tui.MARK_WORD.values(), *tui.SRC_WORD.values(),
+                                          *tui.SECTIONS,
                                           tui.CLOSE_TEXT])
         self.assertIsNone(CJK.search(text))
         self.assertIsNone(CJK.search(cli.build_parser().format_help()))

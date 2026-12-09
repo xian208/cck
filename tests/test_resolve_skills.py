@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, explained, run, select_item  # noqa: E402
+from helpers import Base, ResolveTestBase, explained, goto, run, select_item  # noqa: E402
 from cck import cli, resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -230,7 +230,8 @@ class BuiltinSkillsTest(Base):
         d = self.detail(F.SID_HOME)
         diffs = {x.name: x for x in d.diffs}
         self.assertEqual(diffs["simplify"].kind, M.DIFF_UNEXPLAINED)
-        self.assertIn("bundled", diffs["simplify"].reason)
+        self.assertIn("source not found", diffs["simplify"].reason)
+        self.assertIn("Claude Code version", diffs["simplify"].reason)
         self.assertEqual(d.bundled, {})
         ex = resolve.explain("simplify", self.home)
         self.assertEqual(ex.kind, "unknown")
@@ -300,9 +301,11 @@ class ProjectSkillsAndCommandsTest(Base):
         self.assertFalse([x for x in d.diffs if x.name in names], d.diffs)
         self.assertFalse([x for x in d.not_compared if x.name in names], d.not_compared)
         rows = {r["name"]: r for r in tui.session_rows(d, 120) if r["kind"] == "sskill"}
-        self.assertIn("pskl", rows["proj-deploy"]["text"])
-        self.assertIn("pcmd", rows["deploy-arena"]["text"])
-        self.assertIn("ucmd", rows["my-cmd"]["text"])
+        self.assertIn("./skills", rows["proj-deploy"]["text"])
+        self.assertIn("./cmds", rows["deploy-arena"]["text"])
+        self.assertIn("~/cmds", rows["my-cmd"]["text"])
+        narrow = {r["name"]: r for r in tui.session_rows(d, 48) if r["kind"] == "sskill"}
+        self.assertIn("pskl", narrow["proj-deploy"]["text"])
         self.assertIn("and loaded", rows["proj-deploy"]["reason"])
 
     def test_expected_but_not_loaded_is_plus(self):
@@ -354,15 +357,20 @@ class ProjectSkillsAndCommandsTest(Base):
     def test_tui_group_rows(self):
         app = tui.App(self.server)
         select_item(app, "project", lambda it: it["project"].path == self.server)
-        rows = app.right_rows(100)
-        texts = [r["text"] for r in rows if r["kind"] == "group"]
-        self.assertTrue(any("project skills (1)" in t for t in texts), texts)
-        self.assertTrue(any("project commands (1)" in t for t in texts), texts)
+        goto(app, "Skills", width=100)
+        app.handle_key("enter")
+        names = [r["node"].name for r in app.right_rows(100) if r["kind"] == "node"]
+        self.assertIn(".claude/skills", names)       # project skills
+        self.assertIn(".claude/commands", names)     # project commands
+        self.assertIn("~/.claude/commands", names)   # user commands
+        row = goto(app, "Skills", ".claude/commands", "deploy-arena", width=100)
+        self.assertIn("on", row["text"])
 
     def test_help_and_legend_codes(self):
+        # The codes stay in the CLI legend; the TUI names the folders.
         help_text = "\n".join(tui.HELP_TEXT)
+        self.assertIn("each plugin or skill folder", help_text)
         for code in ("pskl", "ucmd", "pcmd"):
-            self.assertIn(code, help_text)
             self.assertIn(code, tui.LEGEND_SRC)
             self.assertIn(code, M.SRC_ABBR.values())
 
@@ -410,13 +418,12 @@ class ShadowedNameTest(Base):
     def test_tui_description(self):
         app = tui.App(self.server)
         select_item(app, "project", lambda it: it["project"].path == self.server)
-        app.focus = "right"
-        app.expanded.add("group:" + M.LAYER_USER_COMMANDS)
-        rows = app.right_rows(100)
-        i = [k for k, r in enumerate(rows) if r["kind"] == "skill"
-             and r["skill"].name == "dup" and r["skill"].source == M.LAYER_USER_COMMANDS][0]
-        self.assertIn("shadowed", rows[i]["text"])
-        app.right_sel = i
+        row = goto(app, "Skills", "~/.claude/commands", "dup", width=100)
+        self.assertEqual(row["node"].state, "not loaded: shadowed")
+        path = app.right_rows(100)[0]        # the only row: its state said once
+        self.assertIn("all not loaded: shadowed", path["text"])
+        self.assertIn("! not loaded: a user skill of the same name takes precedence",
+                      app.detail_text(400))   # the key point
         self.assertNotIn("Shadowed", app.detail_text(400))
         self.assertIn("Shadowed: a user skill of the same name takes precedence",
                       explained(app))

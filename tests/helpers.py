@@ -41,6 +41,109 @@ def select_item(app, kind, match):
                     and match(it)][0]
 
 
+def goto(app, *names, width=120):
+    """In the right pane's drill-down: from the top level, go into each
+    of names[:-1] and select the row names[-1] (node names; a group
+    without its count). Returns the selected row."""
+    app.focus = "right"
+    app.query = ""
+    app.inv_path()[:] = []
+    for i, name in enumerate(names):
+        rows = app.right_rows(width)
+        found = [j for j, r in enumerate(rows) if r["kind"] == "node"
+                 and (r["node"].name == name or r["node"].key == name)]
+        if not found:
+            raise AssertionError("no row %r in %r" % (name, [
+                r["node"].name for r in rows if r["kind"] == "node"]))
+        app.right_sel = found[0]
+        if i < len(names) - 1:
+            app.handle_key("enter")
+    return app.selected_row(width)
+
+
+def goto_node(app, match, *names, width=120):
+    """goto names (a level), then select the first row there whose node
+    match() accepts."""
+    if names:
+        goto(app, *names, width=width)
+        app.handle_key("enter")
+    rows = app.right_rows(width)
+    found = [j for j, r in enumerate(rows) if r["kind"] == "node" and match(r["node"])]
+    if not found:
+        raise AssertionError("no matching row in %r" % [
+            r["node"].name for r in rows if r["kind"] == "node"])
+    app.right_sel = found[0]
+    return app.selected_row(width)
+
+
+def goto_plugin(app, pid, width=120):
+    """Select plugin pid in the Plugins group of the right pane."""
+    return goto_node(app, lambda n: getattr(n.target, "plugin", None) is not None
+                     and n.target.plugin.id == pid, "Plugins", width=width)
+
+
+def goto_name(app, name, width=120):
+    """Select the first node named name anywhere in the right pane's tree
+    (outside Needs attention): its level is shown, the row selected."""
+    inv = app.inventory()[0]
+    if inv is None:
+        raise AssertionError("no inventory: %r" % (app.inventory(),))
+
+    def find(nodes, parents):
+        for n in nodes:
+            if n.group == "attention" and n.kind == "group":
+                continue
+            if n.name == name:
+                return parents
+            got = find(n.children, parents + [n.key])
+            if got is not None:
+                return got
+        return None
+    path = find(inv.nodes, [])
+    if path is None:
+        raise AssertionError("no node %r" % name)
+    app.focus = "right"
+    app.query = ""
+    app.inv_path()[:] = path
+    rows = app.right_rows(width)
+    app.right_sel = next(j for j, r in enumerate(rows) if r["kind"] == "node"
+                         and r["node"].name == name)
+    return app.selected_row(width)
+
+
+def each_row(app, width=120):
+    """Select every row of every level of the right pane's drill-down in
+    turn (the Needs attention group's items once, at their own level);
+    yields (path, row) with the row selected."""
+    inv = app.inventory()[0]
+    if inv is None:
+        raise AssertionError("no inventory: %r" % (app.inventory(),))
+    app.focus = "right"
+    app.query = ""
+
+    def levels(nodes, path):
+        yield path
+        for n in nodes:
+            if n.group == "attention" and n.kind == "group":
+                yield path + [n.key]
+            elif n.children:
+                yield from levels(n.children, path + [n.key])
+    for path in list(levels(inv.nodes, [])):
+        app.inv_path()[:] = path
+        rows = app.right_rows(width)
+        for i, r in enumerate(rows):
+            if r["sel"]:
+                app.right_sel = i
+                app.right_top = 0
+                yield path, r
+    app.inv_path()[:] = []
+
+
+def node_rows(app, width=120):
+    """The node rows of the level shown."""
+    return [r for r in app.right_rows(width) if r["kind"] == "node"]
+
+
 def explained(app):
     """The text of the explain overlay of the selected row."""
     app.handle_key("e")
@@ -221,11 +324,13 @@ class FakeSources:
         if name in ("marketplaces", "installed_records", "plugin_json_version",
                     "listing_descriptions", "listing_aliases", "last_full_listing_time",
                     "transcript_version", "claude_executable",
-                    "bundled_evidence", "bundled_evidence_pairs", "latest_transcript",
+                    "bundled_evidence", "bundled_evidence_pairs", "bundled_elsewhere",
+                    "latest_transcript",
                     "project_skills", "user_commands", "project_commands",
                     "dir_transcripts", "newest_transcripts", "current_version",
                     "version_older", "transcript_project_dir", "versions_dir",
-                    "scoped_installs"):
+                    "scoped_installs", "last_plugin_reload", "invoked_skills", "transcript_titles",
+                    "plugin_agents", "loaded_agents", "user_agents", "project_agents"):
             return getattr(sources, name)
         raise AttributeError(name)
 

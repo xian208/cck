@@ -11,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, explained, run, run_json, select_item  # noqa: E402
+from helpers import Base, ResolveTestBase, explained, goto, run, run_json, select_item  # noqa: E402
 from cck import cli, resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -264,10 +264,7 @@ class SyncedGroupExplainTest(Base):
     def test_tui_session_node(self):
         app = tui.App(self.home)
         select_item(app, "session", lambda it: it["session"].session_id == F.SID_HOME)
-        app.focus = "right"
-        rows = app.right_rows(80)
-        key = "plugin:" + M.SYNCED_SKILL_PREFIX
-        app.right_sel = [i for i, r in enumerate(rows) if r.get("key") == key][0]
+        goto(app, "Skills", M.SYNCED_SKILL_PREFIX, width=80)
         text = explained(app)
         self.assertIn("account-synced skills from claude.ai", text)
         self.assertNotIn("source is unknown", text)

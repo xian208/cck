@@ -2,6 +2,7 @@
 (account-synced plugins installed before the listing, unknown states),
 versions behind the current one, and the session tree."""
 
+import datetime
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
 from helpers import (  # noqa: E402
-    LISTING_AT, LK_SKILLS, Base, ResolveTestBase, run, select_item)
+    LISTING_AT, LK_SKILLS, Base, ResolveTestBase, explained, run, select_item)
 from cck import resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -136,6 +137,7 @@ class GuardTest(Base):
         os.chmod(d, 0)
         self.addCleanup(os.chmod, d, 0o755)
         self.changed()
+        self.changed()
         ex = resolve.explain("no-such-skill", self.home)
         self.assertEqual(ex.kind, "unknown")
         self.assertIn("unknown (the skills directory could not be read)", ex.summary)
@@ -170,14 +172,23 @@ class NotComparedTest(Base):
         self.assertIn("not compared: plugin-authoring", text)
 
     def test_session_view_does_not_load_overview(self):
+        # Round 4: the session's Plugins group needs the folder's plugin
+        # states, so the overview of that folder is read: once, then cached.
         app = tui.App(self.home)
         calls = []
-        real = app.loader.overview
-        app.loader.overview = lambda d: calls.append(d) or real(d)
-        i = [k for k, it in enumerate(app.items) if it["kind"] == "session"][0]
-        app.left_sel = i
-        app.render(24, 80)
-        self.assertEqual(calls, [])
+        real = resolve.overview
+        with mock.patch.object(resolve, "overview",
+                               lambda d, *a, **k: calls.append(d) or real(d, *a, **k)):
+            i = [k for k, it in enumerate(app.items) if it["kind"] == "session"][0]
+            app.left_sel = i
+            app.render(24, 80)
+            d = app.items[i]["session"].cwd
+            n = len([c for c in calls if os.path.realpath(c) == os.path.realpath(d)])
+            app.render(24, 80)
+            app.render(24, 80)
+        self.assertLessEqual(n, 1)
+        self.assertEqual(len([c for c in calls if os.path.realpath(c) ==
+                              os.path.realpath(d)]), n)
 
 
 # account-synced plugin skills that the session never loads
@@ -312,6 +323,115 @@ class DeferredReasonNamesCurrentTest(Base):
 
 
 # sessions behind the current version
+def _reload_records(cwd, sid, when, n=900):
+    """What Claude Code 2.1.339 writes for /reload-plugins (live test,
+    design doc): a meta caveat record, then a user record whose content
+    names the command, then a local_command system record."""
+    base = {"isSidechain": False, "cwd": cwd, "sessionId": sid, "version": F.CC_VERSION,
+            "timestamp": when, "userType": "external", "entrypoint": "cli"}
+    return [
+        dict(base, type="user", uuid="r-%d" % n, isMeta=True, message={
+            "role": "user", "content": "<local-command-caveat>The command below was run "
+            "directly in Claude Code.</local-command-caveat>"}),
+        dict(base, type="user", uuid="r-%d" % (n + 1), message={
+            "role": "user", "content": "<command-name>/reload-plugins</command-name>\n"
+            "            <command-message>reload-plugins</command-message>\n"
+            "            <command-args></command-args>"}),
+        dict(base, type="system", subtype="local_command", uuid="r-%d" % (n + 2),
+             content="<local-command-stdout>Reloaded: 15 plugins</local-command-stdout>",
+             commandRun={"command": "reload-plugins", "args": ""}),
+    ]
+
+
+RELOAD_AT = "2026-12-01T10:35:00.000Z"
+
+
+def _hhmm(iso):
+    return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone() \
+        .strftime("%H:%M")
+
+
+class ReloadPluginsTest(Base):
+    """/reload-plugins does not send a new skill_listing, and the model still
+    sees the skills of a plugin turned off before it (live test, 2.1.339).
+    So the diff stays and the session says it was reloaded, but skills need
+    a restart."""
+
+    def append(self, path, records):
+        with open(path, "a", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+        self.changed()
+
+    def home_transcript(self):
+        return self.fx.transcript(self.home, F.SID_HOME)
+
+    def test_last_plugin_reload(self):
+        t = self.home_transcript()
+        self.assertIsNone(sources.last_plugin_reload(t))
+        self.append(t, _reload_records(self.home, F.SID_HOME, "2026-12-01T10:20:00.000Z"))
+        self.append(t, _reload_records(self.home, F.SID_HOME, RELOAD_AT, n=950))
+        self.assertEqual(sources.last_plugin_reload(t), RELOAD_AT)
+        self.assertIsNone(sources.last_plugin_reload(self.fx.path("nope.jsonl")))
+
+    def test_typed_text_is_not_a_reload(self):
+        t = self.home_transcript()
+        self.append(t, [F._message("user", "<command-name>/reload-plugins</command-name>",
+                                   self.home, F.SID_HOME, 990),
+                        F._message("assistant", "<command-name>/reload-plugins</command-name>",
+                                   self.home, F.SID_HOME, 991)])
+        # content as a list of text blocks is what a typed prompt looks like
+        self.assertIsNone(sources.last_plugin_reload(t))
+
+    def test_reload_plugins_keeps_diff_with_note(self):
+        self.append(self.home_transcript(),
+                    _reload_records(self.home, F.SID_HOME, RELOAD_AT))
+        d = next(x for x in resolve.session_details() if x.session.session_id == F.SID_HOME)
+        self.assertEqual(d.reloaded_at, RELOAD_AT)
+        self.assertEqual(d.session.pending, {"+": 2, "-": 1, "?": 0})   # diff kept
+        note = "reloaded %s, skills need restart" % _hhmm(RELOAD_AT)
+        self.assertEqual(tui.reload_note(d.session), note)
+        # CLI
+        _, text = run(["sessions"])
+        self.assertIn(note, text)
+        # TUI: one left pane line marked "!" (restart diff); the note is in
+        # the bottom panel, with the restart words before it
+        app = tui.App(self.home)
+        self.assertFalse(any("reloaded" in x.get("text", "") for x in app.items))
+        row = next(x for x in app.items if x["kind"] == "session"
+                   and x["session"].session_id == F.SID_HOME)
+        self.assertTrue(row["attention"])
+        self.assertIn(" !", tui.left_text(row, 24, self.home, False))
+        select_item(app, "session", lambda it: it["session"].session_id == F.SID_HOME)
+        text = app.detail_text(400)
+        self.assertIn(note, text)
+        self.assertLess(text.index("adds 2 skills"), text.index(note))
+        # e says why: /reload-plugins does not add or remove skills
+        text = explained(app)
+        self.assertIn(tui.RELOAD_NOTE_TEXT % note, text)
+        self.assertIn("does not add or remove skills", text)
+
+    def test_reload_before_last_full_listing_ignored(self):
+        # A reload followed by a new full listing (a restart or resume) is
+        # no longer what the session runs on.
+        t = self.home_transcript()
+        with open(t, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        with open(t, "w", encoding="utf-8") as f:
+            for r in _reload_records(self.home, F.SID_HOME, "2026-12-01T09:00:00.000Z"):
+                f.write(json.dumps(r) + "\n")
+            f.write("\n".join(lines) + "\n")
+        self.changed()
+        d = next(x for x in resolve.session_details() if x.session.session_id == F.SID_HOME)
+        self.assertIsNone(d.reloaded_at)
+        self.assertEqual(tui.reload_note(d.session), "")
+
+    def test_no_note_without_restart_diff(self):
+        s = M.Session(session_id="x", short_id="x", cwd="/", pending={"+": 0, "-": 0, "?": 1},
+                      reloaded_at=RELOAD_AT)
+        self.assertEqual(tui.reload_note(s), "")
+
+
 class VersionBehindTest(Base):
     def setUp(self):
         super().setUp()
@@ -333,15 +453,17 @@ class VersionBehindTest(Base):
 
     def test_tui_session(self):
         app = tui.App(self.home)
-        infos = [x["text"].strip() for x in app.items if x["kind"] == "info"]
-        self.assertIn("v%s < %s" % (F.CC_VERSION, NEW_VERSION), infos)
-        for x in app.items:
-            self.assertLessEqual(tui.dwidth(x.get("text", "")), tui.LEFT_NARROW)
+        self.assertFalse(any("old version" in x.get("text", "") for x in app.items))
+        rows = [x for x in app.items if x["kind"] == "session"]
+        self.assertTrue(rows and all(x["attention"] for x in rows))   # all behind
+        for x in rows:
+            self.assertIn(" !", tui.left_text(x, tui.LEFT_NARROW, self.home, False))
         select_item(app, "session", lambda it: it["session"].session_id == F.SID_BG)
-        self.assertIn("v%s (current %s)" % (F.CC_VERSION, NEW_VERSION),
-                      app.right_title(120))
         text = app.detail_text(400)
-        self.assertIn("a restart moves it to %s" % NEW_VERSION, text)
+        self.assertIn("old version %s (%s installed)" % (F.CC_VERSION, NEW_VERSION), text)
+        self.assertIn("a restart moves it to %s" % NEW_VERSION, explained(app))
+        # within the panel's first 3 lines at 80 columns
+        self.assertIn("old version", " ".join(app.detail_lines(77, 3)))
 
     def test_no_mark_when_current(self):
         os.remove(self.fx.path(".local", "share", "claude", "versions", NEW_VERSION))
@@ -429,6 +551,125 @@ class TreeTest(Base):
             self.assertEqual(x["tree"][0]["kind"], "group")
             for d in x["diffs"]:
                 self.assertIn("status", d)
+
+
+SP_AGENT = "superpowers:code-reviewer"
+FD_AGENT = "frontend-design:fd-reviewer"
+
+
+class AgentSourcesTest(Base):
+    """sources.plugin_agents / user_agents / project_agents / loaded_agents."""
+
+    def sp_path(self):
+        return self.fx.path(".claude", "plugins", "cache", F.MKT, "superpowers", "7.0.2")
+
+    def test_plugin_agents_use_frontmatter_name(self):
+        # reviewer.md says name: code-reviewer; notes.md has no frontmatter
+        self.assertEqual(sources.plugin_agents(self.sp_path()), ["code-reviewer"])
+        self.assertEqual(sources.plugin_agents(self.fx.path("nowhere")), [])
+        self.assertEqual(sources.user_agents(), ["my-helper"])
+        self.assertEqual(sources.project_agents(self.home), [])   # same dir as user
+        self.assertEqual(sources.project_agents(self.server), [])
+
+    def test_unreadable_agents_dir_is_unknown(self):
+        d = os.path.join(self.sp_path(), "agents")
+        os.chmod(d, 0)
+        try:
+            if os.access(d, os.R_OK):
+                self.skipTest("running as root")
+            self.assertIs(sources.plugin_agents(self.sp_path()), M.UNKNOWN)
+        finally:
+            os.chmod(d, 0o755)
+
+    def test_loaded_agents_accumulates_deltas(self):
+        t = self.fx.transcript(self.server, F.SID_BG)
+        self.assertEqual(sources.loaded_agents(t), (M.UNKNOWN, set()))   # no record
+        F.append_records(t, [
+            F.agent_delta(["old"], [], True, self.server, F.SID_BG, 900),
+            F.agent_delta(F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT], [], True,
+                          self.server, F.SID_BG, 901),
+            F.agent_delta(["my-helper"], [FD_AGENT], False, self.server, F.SID_BG, 902),
+        ])
+        self.changed()
+        types, builtin = sources.loaded_agents(t)
+        self.assertEqual(types, set(F.BUILTIN_AGENTS) | {SP_AGENT, "my-helper"})
+        self.assertEqual(builtin, set(F.BUILTIN_AGENTS))
+        self.assertEqual(sources.loaded_agents(self.fx.path("missing.jsonl")),
+                         (M.UNKNOWN, set()))
+
+
+class AgentDiffTest(Base):
+    def detail(self, sid, records):
+        cwd = self.server if sid == F.SID_BG else self.home
+        F.append_records(self.fx.transcript(cwd, sid), records)
+        self.changed()
+        s = {x.session_id: x for x in resolve.sessions()}[sid]
+        return resolve.session_diff(s)
+
+    def agent_diffs(self, d):
+        return {x.name: (x.kind, x.src) for x in d.diffs if x.item == "agent"}
+
+    def test_agent_diff_after_plugin_off(self):
+        # frontend-design is off in the server's local settings, but the
+        # session listed its agent: it goes away after a restart.
+        d = self.detail(F.SID_BG, [F.agent_delta(
+            F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT, "my-helper"], [], True,
+            self.server, F.SID_BG, 901)])
+        self.assertEqual(self.agent_diffs(d), {FD_AGENT: ("-", "local")})
+        self.assertEqual(d.session.pending, {"+": 0, "-": 3, "?": 0})
+        self.assertTrue(all(x.item == "skill" for x in d.diffs if x.name != FD_AGENT))
+        self.assertEqual(d.agents, sorted(F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT,
+                                                             "my-helper"]))
+        reason = [x.reason for x in d.diffs if x.name == FD_AGENT][0]
+        self.assertIn("agent", reason)
+
+    def test_reload_plugins_delta_applied(self):
+        # /reload-plugins sends an isInitial false delta that removes the
+        # agent of the plugin turned off: nothing left to apply.
+        d = self.detail(F.SID_BG, [
+            F.agent_delta(F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT, "my-helper"], [], True,
+                          self.server, F.SID_BG, 901),
+            F.agent_delta([], [FD_AGENT], False, self.server, F.SID_BG, 902)])
+        self.assertEqual(self.agent_diffs(d), {})
+
+    def test_expected_agent_not_loaded_and_unknown_agent(self):
+        d = self.detail(F.SID_HOME, [F.agent_delta(
+            F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT, "mystery"], [], True,
+            self.home, F.SID_HOME, 901)])
+        self.assertEqual(self.agent_diffs(d), {"my-helper": ("+", M.LAYER_USER_AGENTS),
+                                               "mystery": ("?", M.UNKNOWN)})
+
+    def test_no_agent_record_no_agent_rows(self):
+        s = {x.session_id: x for x in resolve.sessions()}[F.SID_BG]
+        d = resolve.session_diff(s)
+        self.assertIs(d.agents, M.UNKNOWN)
+        self.assertEqual([x for x in d.diffs if x.item == "agent"], [])
+        keys = [n.key for n in d.tree]
+        self.assertNotIn("group:builtin-agents", keys)
+
+    def test_tree_counts_and_builtin_group(self):
+        d = self.detail(F.SID_BG, [F.agent_delta(
+            F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT, "my-helper"], [], True,
+            self.server, F.SID_BG, 901)])
+        nodes = {n.key: n for n in d.tree}
+        plugins = {c.key: c for c in nodes["group:plugins"].children}
+        sp = plugins["plugin:" + F.SUPERPOWERS]
+        self.assertEqual((sp.agents_loaded, sp.agents_expected), (1, 1))
+        self.assertEqual(resolve.count_text(sp), "skills %d/%d, agents 1/1" % (
+            sp.loaded, sp.expected))
+        fd = plugins["plugin:" + F.FRONTEND]
+        self.assertEqual((fd.agents_loaded, fd.agents_expected), (1, 0))
+        lk = plugins["plugin:" + F.LEARNING_KIT]
+        self.assertIsNone(lk.agents_expected)
+        self.assertEqual(resolve.count_text(lk), "%d/%d" % (lk.loaded, lk.expected))
+        bi = nodes["group:builtin-agents"]
+        self.assertEqual(bi.title, "Built-in agents (Claude Code %s)" % F.CC_VERSION)
+        self.assertEqual(sorted(x.title for x in bi.children), sorted(F.BUILTIN_AGENTS))
+        self.assertTrue(all(x.kind == "agent" for x in bi.children))
+        yours = nodes["group:your-agents"]
+        self.assertEqual([x.title for x in resolve._leaves(yours.children)], ["my-helper"])
+        att = [x.title for x in nodes["group:attention"].children]
+        self.assertIn(FD_AGENT, att)
 
 
 if __name__ == "__main__":

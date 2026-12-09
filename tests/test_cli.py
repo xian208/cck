@@ -15,8 +15,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import ROOT, Base, run, run_json  # noqa: E402
-from cck import cli, tui  # noqa: E402
+from helpers import ROOT, Base, goto_plugin, run, run_json  # noqa: E402
+from cck import cli, resolve, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
 
@@ -74,9 +74,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(set(ss), {F.SID_HOME, F.SID_BG})
         for x in ss.values():
             self.assertEqual(set(x), {"session", "loaded", "expected", "diffs", "mcp", "bundled",
-                                      "not_compared", "tree"})
+                                      "not_compared", "tree", "reloaded_at", "invoked",
+                                      "agents", "builtin_agents"})
+            self.assertIsNone(x["reloaded_at"])        # no /reload-plugins in fixtures
             for diff in x["diffs"]:
-                self.assertEqual(set(diff), {"name", "kind", "src", "reason", "status"})
+                self.assertEqual(set(diff), {"name", "kind", "src", "reason", "status",
+                                             "item"})
                 self.assertIn(diff["kind"], ("+", "-", "?"))
         self.assertEqual(ss[F.SID_BG]["session"]["kind"], "background")
         self.assertEqual(ss[F.SID_HOME]["loaded"], F.LOADED[F.SID_HOME])
@@ -87,7 +90,8 @@ class CliTest(unittest.TestCase):
     def test_sessions_text(self):
         code, text = run(["sessions"])
         self.assertEqual(code, 0)
-        self.assertIn("dd3e603b", text)
+        self.assertIn("hpcjudge-deploy-systemtest-prep", text)
+        self.assertNotIn("dd3e603b", text)   # names, not ids
         self.assertIn("pending +2 -1", text)
 
     def test_explain_plugin(self):
@@ -255,10 +259,7 @@ class ExplainTableTest(Base):
 
     def test_tui_overlay_headings(self):
         app = tui.App(self.server)
-        app.focus = "right"
-        rows = app.right_rows(80)
-        app.right_sel = [i for i, r in enumerate(rows) if r["kind"] == "plugin"
-                         and r["state"].plugin.id == F.FRONTEND][0]
+        goto_plugin(app, F.FRONTEND)
         app.handle_key("e")
         lines = app.overlay[1]
         self.assertIn("enabledPlugins[%s]:" % F.FRONTEND, lines)
@@ -270,17 +271,20 @@ class CliTextTest(Base):
     def test_sessions_header_and_grouped_pending(self):
         _, text = run(["sessions"])
         lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("id "), lines[0])
+        self.assertTrue(lines[0].startswith("name "), lines[0])
         for col in ("name", "kind", "state", "version", "tmux", "cwd", "pending"):
             self.assertIn(col, lines[0])
-        self.assertEqual(lines[-2:], [tui.LEGEND_SESSION, tui.LEGEND_SRC])
+        self.assertEqual(lines[-3:], tui.LEGEND_SESSION.split("\n") + [tui.LEGEND_SRC])
         reasons = [ln.strip() for i, ln in enumerate(lines) if ln.startswith("        ")
                    and not lines[i - 1].startswith("    not compared:")]
         self.assertTrue(reasons)
         self.assertEqual(len(reasons), len(set(reasons)))   # no repeated reason
         for r in reasons:
-            self.assertTrue(r.startswith(("appears after reload:", "disappears after reload:",
-                                          "no known source:")), r)
+            self.assertTrue(r.startswith((resolve.VERDICT_ADD, resolve.VERDICT_REMOVE,
+                                          resolve.VERDICT_AGENT_ADD,
+                                          resolve.VERDICT_AGENT_REMOVE,
+                                          "source not found:")), r)
+            self.assertNotIn("reload:", r)
         skipped = [lines[i + 1].strip() for i, ln in enumerate(lines)
                    if ln.startswith("    not compared:")]
         for r in skipped:
@@ -296,8 +300,8 @@ class CliTextTest(Base):
     def test_reasons_start_with_verdict(self):
         d = self.detail(F.SID_HOME)
         for x in d.diffs:
-            want = {"+": "appears after reload: ", "-": "disappears after reload: ",
-                    "?": "no known source: "}[x.kind]
+            want = {"+": "added by a restart: ", "-": "dropped by a restart: ",
+                    "?": "source not found: "}[x.kind]
             self.assertTrue(x.reason.startswith(want), x.reason)
 
 
@@ -319,7 +323,7 @@ class SessionColumnsTest(Base):
 
     def test_sessions_text_has_tmux(self):
         _, text = run(["sessions"])
-        line = [ln for ln in text.splitlines() if ln.startswith(F.SID_HOME[:8])][0]
+        line = [ln for ln in text.splitlines() if ln.startswith("ubuntu-77 ")][0]
         self.assertIn("0:@0.%0", line)
         self.assertIn("tmux", text.splitlines()[0])   # header row names the columns
         self.assertIn(F.CC_VERSION, line)
@@ -329,9 +333,15 @@ class SessionColumnsTest(Base):
         i = [k for k, it in enumerate(app.items) if it["kind"] == "session"
              and it["session"].session_id == F.SID_HOME][0]
         app.left_sel = i
-        screen = "\n".join(app.render(30, 100))
-        self.assertIn("v" + F.CC_VERSION, screen)
-        self.assertIn("tmux 0:@0.%0", screen)
+        app.render(30, 100)
+        # Round 4: line 1 is the name and folder; the version and the tmux
+        # pane are on the session's e page and t.
+        app.handle_key("e")
+        page = "\n".join(app.overlay[1])
+        self.assertIn("Claude Code version: " + F.CC_VERSION, page)
+        app.overlay = None
+        app.handle_key("t")
+        self.assertIn("0:@0.%0", "\n".join(app.overlay[1]))
 
 
 # expected plugin skills carry the plugin's deciding layer
@@ -351,12 +361,12 @@ class ExpectedSourceTest(Base):
 class CliTreeTest(Base):
     def test_indentation(self):
         lines = run(["sessions"])[1].splitlines()
-        i = next(k for k, ln in enumerate(lines) if ln.startswith(F.SID_HOME[:8]))
+        i = next(k for k, ln in enumerate(lines) if ln.startswith("ubuntu-77 "))
         block = lines[i + 1:]
         # MCP state, worded as in the TUI description bar
         self.assertEqual(block[0], "  MCP: none pending or failed.")
         self.assertEqual(block[1], "  NEEDS ATTENTION (4)")
-        j = next(k for k, ln in enumerate(lines) if ln.startswith(F.SID_BG[:8]))
+        j = next(k for k, ln in enumerate(lines) if ln.startswith("hpcjudge-deploy"))
         self.assertTrue(lines[j + 1].startswith("  MCP"), lines[j + 1])
         self.assertIn("  Plugins  5/7 loaded  +2", block)
         self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1", block)

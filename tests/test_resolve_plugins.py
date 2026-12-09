@@ -11,7 +11,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, run, run_json, select_item  # noqa: E402
+from helpers import Base, ResolveTestBase, run, run_json, select_item, explained  # noqa: E402
 from cck import resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -146,8 +146,8 @@ class ReadOnlyLayersTest(Base):
         self.assertIn("1 read-only", ov.summary)           # only authoring is left
         rows = {r["state"].plugin.id: r["text"] for r in
                 tui.overview_rows(ov, set(), 80) if r["kind"] == "plugin"}
-        self.assertIn("[-] learning-kit", rows[F.LEARNING_KIT])
-        self.assertTrue(rows[F.LEARNING_KIT].rstrip().endswith("proj"))
+        self.assertIn("off      learning-kit", rows[F.LEARNING_KIT])
+        self.assertTrue(rows[F.LEARNING_KIT].rstrip().endswith("project"))
 
     def test_explain_credits_the_layer(self):
         ex = resolve.explain("learning-kit:learn-topic", self.server)
@@ -187,7 +187,7 @@ class NotInstalledTest(Base):
                          "ghost-plugin: on by user settings, but not installed.")
         rows = [r["text"] for r in tui.overview_rows(resolve.overview(self.server), set(), 80)
                 if r["kind"] == "plugin"]
-        self.assertTrue(any(t[1:].startswith("[!] ghost-plugin") for t in rows), rows)
+        self.assertTrue(any(t[3:].startswith("missing  ghost-plugin") for t in rows), rows)
 
     def test_off_here_but_not_installed(self):
         self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
@@ -260,10 +260,13 @@ class ProjectBadgeTest(Base):
         app = tui.App(self.home)
         i = [k for k, it in enumerate(app.items) if it["kind"] == "project"
              and it["project"].path == self.server][0]
-        self.assertEqual(app.items[i + 1]["text"].strip(), "+1P -1x")
+        self.assertEqual(resolve.project_badge_plugins(self.server),
+                         (["pyright-lsp"], ["frontend-design"]))
+        texts = [tui.left_text(x, 24, self.home, False).strip() for x in app.items[i + 1:i + 3]]
+        self.assertEqual(texts, ["pyright-lsp on here", "1 plugin off here"])
         self.assertFalse(app.items[i + 1]["sel"])
         screen = "\n".join(app.render(24, 80))
-        self.assertIn("+1P -1x", screen)
+        self.assertIn("pyright-lsp on here", screen)
 
 
 # ~ gets a badge from local settings
@@ -273,9 +276,12 @@ class HomeBadgeTest(Base):
         app = tui.App(self.home)
         select_item(app, "project", lambda it: it["project"].path == self.home)
         i = app.left_sel
-        self.assertEqual(app.items[i + 1]["text"].strip(), "-1x")
-        text = app.detail_text(400)
-        self.assertIn("-1x: plugins that local settings", text)
+        self.assertEqual(tui.left_text(app.items[i + 1], 24, self.home, False).strip(),
+                         "context7 off here")
+        # The panel says it briefly; e says it in full.
+        self.assertIn("local settings: context7 off here", app.detail_text(400))
+        self.assertIn("Local settings (~/.claude/settings.local.json) differ from user "
+                      "settings: 1 plugin turned off here (context7).", explained(app))
 
     def test_on_here(self):
         self.write_settings(self.fx.path(".claude", "settings.local.json"),
@@ -317,8 +323,7 @@ class LatestTest(Base):
             id="x@m", name="x", marketplace="m", version="99f40fddc9a3",
             latest_status=M.LATEST_OUTDATED)))
         self.assertIn("*=update", tui.LEGEND_PLUGINS)
-        self.assertIn("*=upd", tui.LEGEND_PLUGINS_SHORT)
-        self.assertLessEqual(tui.dwidth(tui.LEGEND_PLUGINS_SHORT), 77)
+        self.assertIn("ver 1.0.0*", "\n".join(tui.HELP_TEXT))
 
     def test_explain_texts_and_staleness(self):
         ex = resolve.explain("frontend-design", self.fx.projects["runner"])

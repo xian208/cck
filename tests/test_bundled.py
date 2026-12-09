@@ -19,7 +19,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import NOT_FOUND, Base, explained, run, select_item  # noqa: E402
+from helpers import NOT_FOUND, Base, explained, goto, run, select_item  # noqa: E402
 from cck import resolve, sources, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -509,7 +509,7 @@ class BundledSessionTest(Base):
                 if r["kind"] == "sskill"}
         self.assertIn("probably bundled with Claude Code " + F.CC_VERSION,
                       rows["init"]["reason"])
-        self.assertIn("bndl", rows["loop"]["text"])
+        self.assertIn("bundled", rows["loop"]["text"])
         self.assertIn("bundled with Claude Code " + F.CC_VERSION, rows["loop"]["reason"])
 
     def test_unknown_name_stays_question_mark(self):
@@ -757,12 +757,9 @@ class BundledSeenElsewhereTest(Base):
         self.assertIn("seen in %s" % F.CC_VERSION, tui.skill_row_text(s, 100))
         app = tui.App(self.runner)
         select_item(app, "project", lambda it: it["project"].path == self.runner)
-        app.focus = "right"
-        app.expanded.add("group:" + M.LAYER_BUNDLED)
-        rows = app.right_rows(100)
-        app.right_sel = [i for i, r in enumerate(rows) if r["kind"] == "skill"
-                         and r["skill"].name == "simplify"][0]
-        self.assertNotIn("seen in", app.detail_text(400))
+        goto(app, "Skills", "Bundled with Claude Code", "simplify", width=100)
+        # the bottom panel's key point; e says it in full
+        self.assertIn("seen in %s" % F.CC_VERSION, app.detail_text(400))
         text = explained(app)
         sentence = "No session has run in this directory yet; it was seen in %s" % (
             F.CC_VERSION)
@@ -791,7 +788,8 @@ class DisableBundledTest(Base):
                          {None})
         row = tui._skill_row(bundled[0], 100, None)
         self.assertIn("disableBundledSkills", row["text"])
-        self.assertIn("locl", row["text"])
+        self.assertIn("local", row["text"])
+        self.assertIn("locl", tui._skill_row(bundled[0], 40, None)["text"])   # narrow
 
     def test_explain(self):
         ex = resolve.explain("simplify", self.runner)
@@ -864,15 +862,15 @@ class NonBooleanDisableBundledTest(Base):
         self.assertIn("unk (disableBundledSkills)", row["text"])
         app = tui.App(self.runner)
         select_item(app, "project", lambda it: it["project"].path == self.runner)
-        app.focus = "right"
-        rows = app.right_rows(100)
-        app.expanded.add("group:" + M.LAYER_BUNDLED)
-        rows = app.right_rows(100)
-        app.right_sel = [i for i, r in enumerate(rows) if r["kind"] == "skill"
-                         and r["skill"].source == M.LAYER_BUNDLED][0]
+        row = goto(app, "Skills", "Bundled with Claude Code", "simplify", width=100)
+        self.assertIn("load state unknown", row["text"])
+        self.assertNotIn("unk ", row["text"])
         # The status is in the row and in e (explain); the bar says what it does.
         self.assertNotIn("Unknown:", app.detail_text(200))
-        self.assertIn("Unknown: disableBundledSkills is unknown", explained(app))
+        text = explained(app)
+        self.assertIn("disableBundledSkills is unknown (a settings file could not be read",
+                      text)
+        self.assertIn("so whether it loads here is unknown", text)
 
     def test_session_diff_not_compared(self):
         layers = sources.read_settings_layers(self.runner)

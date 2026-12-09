@@ -11,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F  # noqa: E402
-from helpers import Base  # noqa: E402
+from helpers import Base, goto, select_item  # noqa: E402
 from cck import resolve, tui  # noqa: E402
 from cck import model as M  # noqa: E402
 
@@ -19,18 +19,21 @@ from cck import model as M  # noqa: E402
 W, H = 120, 30
 
 
-def wait_idle(loader, app=None, limit=20.0):
-    """Until nothing loads, rendering meanwhile (a render starts the jobs
-    the view needs, e.g. tokens once the plugins are in)."""
+def wait_idle(loader, app=None, limit=20.0, but=()):
+    """Until nothing loads (but the jobs named in but), rendering
+    meanwhile (a render starts the jobs the view needs, e.g. tokens once
+    the plugins are in)."""
     end = time.monotonic() + limit
     while True:
         seen = loader.version   # as tui.run: a job that ended meanwhile
         if app is not None:     # may let the view start another one
             app.render(H, W)
-        if not loader.busy() and loader.version == seen:
+        busy = [b for b in loader.busy() if b not in but]
+        if not busy and loader.version == seen and (
+                app is None or app._restore is None or not loader.pending()):
             return
         if time.monotonic() > end:
-            raise AssertionError("still loading: %s" % loader.busy())
+            raise AssertionError("still loading: %s" % busy)
         time.sleep(0.01)
 
 
@@ -158,8 +161,8 @@ class PlaceholderTest(BackgroundBase):
         text = "\n".join(lines)
         self.assertIn("loading sessions", lines[0])      # header with spinner
         self.assertIn(lines[0][6], tui.SPINNER)
-        self.assertIn("loading plugins…", text)          # right pane
-        self.assertIn(" loading…", text)                 # summary line
+        self.assertIn("Project · home · ~", lines[1])     # line 1 at once
+        self.assertIn("│  loading…", text)               # right pane
         self.assertIn("  loading…", text)                # left pane SESSIONS
         self.assertNotIn("unknown", text.split("├")[0])  # no false "unknown"
         # Keys work while loading, and q quits at once.
@@ -172,7 +175,12 @@ class PlaceholderTest(BackgroundBase):
         while "sessions" in loader.busy() and time.monotonic() < end:
             time.sleep(0.01)
         text = "\n".join(app.render(H, W))
-        self.assertIn("pending …", text)                 # list shown, diffs pending
+        self.assertIn("ubuntu-77", text)                 # list shown, diffs pending:
+        rows = [x for x in app.items if x["kind"] == "session"]
+        self.assertTrue(rows)
+        self.assertFalse(any(x["attention"] for x in rows))   # no "!" yet
+        select_item(app, "session", lambda it: True)
+        self.assertIn("checking what a restart would change", app.detail_text(W))
         self.assertIn("loading diffs", app.render(H, W)[0])
 
         gates["session_details"].open()
@@ -181,8 +189,11 @@ class PlaceholderTest(BackgroundBase):
         lines = app.render(H, W)
         text = "\n".join(lines)
         self.assertNotIn("loading", text)
-        self.assertNotIn("pending …", text)
-        self.assertIn("superpowers", text)
+        self.assertNotIn("checking", text)
+        # the diffs are in: the session that needs a restart gets its "!"
+        self.assertTrue(any(x["attention"] for x in app.items if x["kind"] == "session"))
+        self.assertIn("Skills (", text)
+        self.assertIn("restart needed", text)
         self.assertEqual(lines[0].count("─") + len("┌ cck ┐"), W)
 
     def test_session_view_while_diffs_load(self):
@@ -201,7 +212,7 @@ class PlaceholderTest(BackgroundBase):
         app.left_sel = next(i for i, it in enumerate(app.items) if it["kind"] == "session")
         text = "\n".join(app.render(H, W))
         self.assertIn("loading skills…", text)
-        self.assertIn("MCP: loading…", text)
+        self.assertIn("checking what a restart would change", text)   # bottom panel
         gate.open()
         wait_idle(loader, app)
         self.assertNotIn("loading", "\n".join(app.render(H, W)))
@@ -217,6 +228,9 @@ class ReloadTest(BackgroundBase):
         app.left_sel = next(i for i, it in enumerate(app.items) if it["kind"] == "session"
                             and it["session"].session_id == F.SID_BG)
         app.focus = "right"
+        wait_idle(loader, app)
+        goto(app, "Skills", width=80)
+        app.handle_key("enter")
         rows = app.right_rows(80)
         app.right_sel = max(i for i, r in enumerate(rows) if r["sel"])
         want = app._row_id(rows[app.right_sel])
@@ -233,6 +247,8 @@ class ReloadTest(BackgroundBase):
         wait_idle(loader, app)
         self.assertEqual(app.status, "reloaded")
         self.assertEqual(app.current()["session"].session_id, F.SID_BG)
+        app.right_rows(80)
+        self.assertEqual(app.inv_path(), ["skills"])      # the level is kept too
         self.assertEqual(app._row_id(app.selected_row()), want)
 
 
@@ -252,11 +268,15 @@ class PendingTokensTest(BackgroundBase):
             time.sleep(0.01)
         self.assertEqual(loader.busy(), ["tokens"])
         ov = loader.overview(self.home)
-        rows = [r for r in app.right_rows(W) if r["kind"] == "plugin"]
-        pending = [r for r in rows if r["state"].tokens is tui.PENDING]
+        wait_idle(loader, app, but=("tokens",))
+        goto(app, "Plugins", width=W)
+        app.handle_key("enter")
+        rows = [r for r in app.right_rows(W) if r["kind"] == "node"]
+        pending = [r for r in rows if r["node"].target.tokens is tui.PENDING]
         self.assertTrue(pending)
-        for r in pending:
-            self.assertIn("…", r["text"])
+        for r in pending:                       # no number yet, never 0
+            if r["node"].at_start == 0 and r["node"].when_used:
+                continue    # /context measured it: 0 at start, its tools when used
             self.assertNotRegex(r["text"], r"\s0\s")
         # Built-in plugins already have details (their skill lists).
         builtin = [st for st in ov.states if st.plugin.builtin and st.plugin.installed]
