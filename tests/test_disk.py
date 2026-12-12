@@ -13,10 +13,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, run, run_json, select_item  # noqa: E402
-from cck import disk, sources, tui  # noqa: E402
-from cck.model import UNKNOWN  # noqa: E402
+import fixtures as F
+from helpers import Base, run, run_json, select_item
+
+from cck import disk, sources, tui
+from cck.model import UNKNOWN
 
 
 def dead_pid():
@@ -182,7 +183,7 @@ class ItemsTest(DiskBase):
         items = disk.items()
         it = self.item("project:" + F.encode_path(self.server), items)
         self.assertFalse(it.deletable)
-        self.assertEqual(it.why_not, "used by session hpcjudge-deploy-systemtest-prep")
+        self.assertEqual(it.why_not, "used by session hubstore-deploy-systemtest-prep")
         self.assertEqual(it.path, self.server)
         # projects/<encoded> plus the file-history of its sessions
         self.assertIn(self.fx.path(".claude", "file-history", F.SID_BG), it.parts)
@@ -265,7 +266,7 @@ class TuiTest(DiskBase):
     def test_disk_tool_in_left_pane(self):
         app = tui.App(self.home)
         tools = [it["tool"] for it in app.items if it["kind"] == "tool"]
-        self.assertEqual(tools, ["unused", "disk"])    # Token usage: in the right pane
+        self.assertEqual(tools, ["switches", "disk"])    # Token usage: in the right pane
         screen = "\n".join(app.render(self.H, self.W))
         self.assertIn("Disk usage", screen)
         self.assertNotIn("Disk usage (", screen)   # not computed until shown
@@ -382,3 +383,51 @@ class DiskAlignmentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeptShownTest(unittest.TestCase):
+    """Which rows cannot be deleted, and why, is visible in the table, the
+    panel and the explain page."""
+
+    def item(self, why, kind="version"):
+        return disk.DiskItem(id="x", kind=kind, label="Claude Code 2.1.337", path="/x",
+                             size=1024, deletable=not why, why_not=why)
+
+    def test_every_reason_is_explained(self):
+        for why in ("current version", "newest version", "used by session ubuntu-77",
+                    "sessions unknown", "a session's version is unknown",
+                    "installed version", "in use", "installs unknown", "in use unknown",
+                    "projects under it", "path unknown", "listed only"):
+            text = disk.why_explained(why)
+            self.assertTrue(text.endswith("."), (why, text))
+            self.assertGreater(len(text), 30, why)
+
+    def test_row_marks_kept_and_keeps_the_reason_whole(self):
+        for w in (40, 60, 80, 120):
+            kept = tui.disk_row_text(self.item("current version"), 1024, w)
+            free = tui.disk_row_text(self.item(""), 1024, w)
+            self.assertEqual(kept[0], tui.KEPT_MARK, kept)
+            self.assertEqual(free[0], " ", free)
+            self.assertEqual(tui.dwidth(kept), w)
+            # a short form, not a cut word
+            self.assertRegex(kept.rstrip(), r" current( version)?$", (w, kept))
+            self.assertTrue(free.rstrip().endswith("can delete"), (w, free))
+
+    def test_panel_and_explain_say_why(self):
+        it = self.item("current version")
+        text = " ".join(t for t, _ in tui.disk_panel(it, 1024, 200))
+        self.assertIn("kept: current version", text)
+        self.assertIn(disk.why_explained("current version"), text)
+        lines = "\n".join(tui.disk_lines(it, 1024))
+        self.assertIn(disk.why_explained("current version"), lines)
+        text = " ".join(t for t, _ in tui.disk_panel(self.item(""), 1024, 80))
+        self.assertIn("can be deleted", text)
+
+    def test_summary_counts_kept(self):
+        items = [self.item("current version"), self.item(""), self.item("listed only")]
+        text = " ".join(t for t, _ in tui.disk_tool_panel(
+            items, {i.id + str(n): 1 for n, i in enumerate(items)}, 200))
+        self.assertIn("2 kept", text)
+
+    def test_ascii(self):
+        self.assertNotEqual(tui.KEPT_MARK.translate(tui.BOX_ASCII), tui.KEPT_MARK)

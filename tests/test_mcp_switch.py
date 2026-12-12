@@ -9,10 +9,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto, select_item  # noqa: E402
-from cck import mcpswitch, resolve, sources, tui  # noqa: E402
-from cck.model import UNKNOWN  # noqa: E402
+import fixtures as F
+from helpers import Base, goto, select_item
+
+from cck import mcpswitch, resolve, sources, tui
+from cck.model import UNKNOWN
 
 W, H = 100, 30
 URL = "https://claude.ai/customize/connectors"
@@ -75,7 +76,7 @@ class TextEditTest(unittest.TestCase):
 
 
 class WriteTest(Base):
-    """set_disabled: backup first, mode kept, read back, no overwrite of a
+    """set_disabled_many: backup first, mode kept, read back, no overwrite of a
     file changed after it was read."""
 
     def cj(self):
@@ -89,7 +90,7 @@ class WriteTest(Base):
         with open(self.cj(), "rb") as f:
             before = f.read()
         os.chmod(self.cj(), 0o640)
-        res = mcpswitch.set_disabled(self.server, "claude.ai Notion", True)
+        res = mcpswitch.set_disabled_many(self.server, {"claude.ai Notion": True})
         self.changed()
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["changed"])
@@ -110,14 +111,14 @@ class WriteTest(Base):
         self.assertEqual(sources.disabled_mcp_servers(self.server), {"claude.ai Notion"})
         # Exact folder only.
         self.assertEqual(sources.disabled_mcp_servers(self.home), set())
-        res = mcpswitch.set_disabled(self.server, "claude.ai Notion", False)
+        res = mcpswitch.set_disabled_many(self.server, {"claude.ai Notion": False})
         self.changed()
         self.assertTrue(res["ok"] and res["changed"])
         self.assertEqual(self.load()["projects"][self.server]["disabledMcpServers"], [])
         self.assertFalse([x for x in os.listdir(self.home) if ".cck-" in x])   # no temp
 
     def test_nothing_to_do(self):
-        res = mcpswitch.set_disabled(self.server, "pg", False)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": False})
         self.assertTrue(res["ok"])
         self.assertFalse(res["changed"])
         self.assertIsNone(res["backup"])
@@ -135,12 +136,38 @@ class WriteTest(Base):
                     f.write(stringify(data) + "\n  ")   # also a different size
             calls.append(1)
 
-        res = mcpswitch.set_disabled(self.server, "pg", True, _before_replace=meanwhile)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True}, _before_replace=meanwhile)
         self.changed()
         self.assertTrue(res["ok"], res)
         self.assertEqual(len(calls), 2)
         data = self.load()
         self.assertEqual(data["numStartups"], 99)   # Claude Code's write kept
+        self.assertEqual(data["projects"][self.server]["disabledMcpServers"], ["pg"])
+
+    def test_same_size_change_is_seen(self):
+        """Claude Code rewrites the file with the same size (a counter of
+        the same width): on a coarse clock the mtime often stays too, so
+        cck compares the bytes; it reads again and keeps that write."""
+        calls = []
+
+        def meanwhile():
+            if not calls:
+                data = self.load()
+                data["numStartups"] = 98 if data.get("numStartups") != 98 else 97
+                with open(self.cj(), "w", encoding="utf-8") as f:
+                    f.write(stringify(data) + "\n")
+            calls.append(1)
+        data = self.load()
+        data["numStartups"] = 10
+        with open(self.cj(), "w", encoding="utf-8") as f:
+            f.write(stringify(data) + "\n")
+        self.changed()
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True}, _before_replace=meanwhile)
+        self.changed()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)                     # read again
+        data = self.load()
+        self.assertEqual(data["numStartups"], 98)           # Claude Code's write kept
         self.assertEqual(data["projects"][self.server]["disabledMcpServers"], ["pg"])
 
     def test_changed_every_time_gives_up(self):
@@ -153,7 +180,7 @@ class WriteTest(Base):
             with open(self.cj(), "w", encoding="utf-8") as f:
                 f.write(stringify(data) + " " * len(n))
 
-        res = mcpswitch.set_disabled(self.server, "pg", True, _before_replace=meanwhile)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True}, _before_replace=meanwhile)
         self.changed()
         self.assertFalse(res["ok"])
         self.assertFalse(res["changed"])
@@ -176,7 +203,7 @@ class WriteTest(Base):
 
         mcpswitch.disabled_in = wrong
         try:
-            res = mcpswitch.set_disabled(self.server, "pg", True)
+            res = mcpswitch.set_disabled_many(self.server, {"pg": True})
         finally:
             mcpswitch.disabled_in = real
         self.changed()
@@ -190,14 +217,14 @@ class WriteTest(Base):
         os.rename(self.cj(), real)
         os.symlink(real, self.cj())
         self.changed()
-        res = mcpswitch.set_disabled(self.server, "pg", True)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True})
         self.assertFalse(res["ok"])
         self.assertTrue(os.path.islink(self.cj()))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".cache", "cck", "backup")))
 
     def test_new_entry_for_folder(self):
         d = os.path.join(self.home, "elsewhere")
-        res = mcpswitch.set_disabled(d, "easel", True)
+        res = mcpswitch.set_disabled_many(d, {"easel": True})
         self.changed()
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.load()["projects"][d], {"disabledMcpServers": ["easel"]})
@@ -218,10 +245,10 @@ class WriteTest(Base):
         with open(self.cj(), "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         self.changed()
-        self.assertEqual(mcpswitch.project_key(data["projects"], link), rp)
+        self.assertEqual(mcpswitch.project_key(link), rp)
         self.assertEqual(sources.disabled_mcp_servers(link), {"b"})
         self.assertEqual(mcpswitch.disabled_in(data, link), ["b"])
-        res = mcpswitch.set_disabled(link, "easel", True)
+        res = mcpswitch.set_disabled_many(link, {"easel": True})
         self.changed()
         self.assertTrue(res["ok"], res)
         after = self.load()["projects"]
@@ -239,7 +266,7 @@ class WriteTest(Base):
         with open(self.cj(), "w", encoding="utf-8") as f:
             f.write(text)
         self.changed()
-        res = mcpswitch.set_disabled(self.server, "pg", True)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True})
         self.assertFalse(res["ok"])
         self.assertFalse(res["changed"])
         with open(self.cj(), encoding="utf-8") as f:
@@ -248,9 +275,70 @@ class WriteTest(Base):
 
     def test_backups_pruned(self):
         for i in range(mcpswitch.BACKUP_KEEP + 3):
-            self.assertTrue(mcpswitch.set_disabled(self.server, "pg", i % 2 == 0)["ok"])
+            self.assertTrue(mcpswitch.set_disabled_many(self.server, {"pg": i % 2 == 0})["ok"])
         self.changed()
         self.assertEqual(len(os.listdir(mcpswitch.backup_dir())), mcpswitch.BACKUP_KEEP)
+
+
+class ManyTest(Base):
+    """set_disabled_many: several names in one read and one guarded write."""
+
+    def cj(self):
+        return sources.claude_json_path()
+
+    def load(self):
+        with open(self.cj(), encoding="utf-8") as f:
+            return json.load(f)
+
+    def backups(self):
+        try:
+            return [x for x in os.listdir(mcpswitch.backup_dir())
+                    if x.startswith(mcpswitch.BACKUP_PREFIX)]
+        except FileNotFoundError:
+            return []
+
+    def test_two_off_one_on(self):
+        data = self.load()
+        data["projects"][self.server]["disabledMcpServers"] = ["easel"]
+        with open(self.cj(), "w", encoding="utf-8") as f:
+            f.write(stringify(data))
+        before = stringify(data)
+        res = mcpswitch.set_disabled_many(self.server, {"claude.ai Notion": True, "pg": True,
+                                                        "easel": False})
+        self.changed()
+        self.assertTrue(res["ok"] and res["changed"], res)
+        self.assertEqual(res["list"], ["claude.ai Notion", "pg"])
+        self.assertEqual(len(self.backups()), 1)
+        want = json.loads(before)
+        want["projects"][self.server]["disabledMcpServers"] = ["claude.ai Notion", "pg"]
+        with open(self.cj(), encoding="utf-8") as f:
+            self.assertEqual(f.read(), stringify(want))   # other bytes as they were
+
+    def test_nothing_to_do(self):
+        res = mcpswitch.set_disabled_many(self.server, {"pg": False, "easel": False})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(self.backups(), [])
+
+    def test_changed_once_is_read_again(self):
+        calls = []
+
+        def meanwhile():
+            if not calls:
+                data = self.load()
+                data["numStartups"] = 99
+                with open(self.cj(), "w", encoding="utf-8") as f:
+                    f.write(stringify(data) + "\n  ")
+            calls.append(1)
+        res = mcpswitch.set_disabled_many(self.server, {"pg": True, "claude.ai Notion": True},
+                                          _before_replace=meanwhile)
+        self.changed()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        data = self.load()
+        self.assertEqual(data["numStartups"], 99)
+        self.assertEqual(data["projects"][self.server]["disabledMcpServers"],
+                         ["pg", "claude.ai Notion"])
 
 
 class NamesTest(Base):
@@ -268,7 +356,7 @@ class NamesTest(Base):
         """A connector no session records any more and a plugin server
         turned off here still get a row, so o can turn them back on."""
         for name in ("claude.ai Gmail", "plugin:design:figma", "gone"):
-            mcpswitch.set_disabled(self.server, name, True)
+            mcpswitch.set_disabled_many(self.server, {name: True})
         self.changed()
         rows = {r[0]: r for r in resolve.mcp_table(self.server)}
         self.assertEqual(rows["claude.ai Gmail"][1], resolve.MCP_CONNECTOR)
@@ -315,25 +403,27 @@ class TuiTest(Base):
         app.handle_key("o")
         title, lines = app.overlay
         text = "\n".join(lines)
-        self.assertEqual(title, "turn claude.ai Notion off")
+        self.assertEqual(title, "turn off 1")
+        self.assertIn("claude.ai Notion", text)
         self.assertIn("disabledMcpServers", text)
         self.assertIn("~/.cache/cck/backup/", text)
         # Account-wide: only the page and the steps.
         self.assertIn(URL, text)
         self.assertIn("Notion", text.split(URL)[1])
-        self.assertIn("y turn off here", text)
+        self.assertIn("y apply", text)
         self.assertTrue(app.slow_key("y"))
         app.handle_key("y")
         self.changed()
         self.assertIsNone(app.overlay)
         self.assertEqual(sources.disabled_mcp_servers(self.home), {"claude.ai Notion"})
         self.assertIn("claude.ai Notion turned off in ~ only", app.status)
+        self.assertIn("o again or U undoes it", app.status)
         self.assertNotIn("…", app.status)
         app.status = ""
         self.select(app, "claude.ai Notion")
         row = app.selected_row(W)
         self.assertIs(app._node_off(row["node"]), True)
-        self.assertIn(tui.MCP_OFF_TEXT, row["text"])
+        self.assertIn("off here", row["text"])
         self.assertIn("o on here", app.keys_text(W))
         panel = " ".join(t for t, _ in app.panel(W))
         self.assertIn("off for this folder only", panel)
@@ -364,7 +454,7 @@ class TuiTest(Base):
         text = " ".join(app.overlay[1])
         self.assertIn("plugin:context7:context7", text)
         self.assertIn("whole plugin", text)
-        self.assertIn("press o there", text)
+        self.assertIn("press o on the plugin row", text)
         self.assertNotIn(URL, text)
         app.handle_key("y")
         self.changed()
@@ -380,7 +470,7 @@ class TuiTest(Base):
         self.select(app, "pg")
         app.handle_key("o")
         text = " ".join(app.overlay[1])
-        self.assertIn("Running sessions here keep their servers until they restart", text)
+        self.assertIn("Running sessions here keep the old setting until restarted: ", text)
         self.assertIn("not tested", text)
         # Review round 3: say to restart them, and that a running session
         # might undo the change (a guess: not tested).
@@ -388,7 +478,7 @@ class TuiTest(Base):
         self.assertIn("undo the change", text)
         app.handle_key("y")
         self.changed()
-        self.assertIn("running session", app.status)
+        self.assertIn("running sessions", app.status)
         self.assertIn("until restarted", app.status)
         self.assertIn("restart them", app.status)
         self.assertIn("might undo it (untested)", app.status)
@@ -408,12 +498,14 @@ class TuiTest(Base):
         finally:
             os.chmod(self.home, 0o755)
         self.changed()
-        self.assertTrue(app.overlay[0].startswith("could not turn pg off"))
-        self.assertIn("~/.claude.json was not changed.", app.overlay[1])
+        self.assertEqual(app.overlay[0], "switched 0 of 1")
+        text = " ".join(app.overlay[1])
+        self.assertIn("failed", text)
+        self.assertIn("nothing written", text)
         self.assertEqual(sources.disabled_mcp_servers(self.server), set())
 
     def test_render_80_and_120(self):
-        mcpswitch.set_disabled(self.home, "claude.ai Notion", True)
+        mcpswitch.set_disabled_many(self.home, {"claude.ai Notion": True})
         self.changed()
         for w in (80, 120):
             app = self.app_at(self.home)

@@ -9,15 +9,23 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
+
+# Fixture sessions name tmux panes such as %0 that may exist on this machine:
+# t (go to pane) and R must never reach the real tmux server, so tmux looks
+# for its socket in an empty folder of its own.
+os.environ.pop("TMUX", None)
+os.environ["TMUX_TMPDIR"] = tempfile.mkdtemp(prefix="cck-test-tmux-")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from cck import cli, resolve, sources  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+
+from cck import cli, resolve, sources
+from cck import model as M
 
 NOT_FOUND = "No installed plugin, skill file, command file or bundled skill named"
 # Time of the fixture transcripts' skill listings.
@@ -77,9 +85,10 @@ def goto_node(app, match, *names, width=120):
 
 
 def goto_plugin(app, pid, width=120):
-    """Select plugin pid in the Plugins group of the right pane."""
+    """Select plugin pid's row in the right pane: its owner row under
+    Skills (the Plugins group is gone; Switches lists every plugin)."""
     return goto_node(app, lambda n: getattr(n.target, "plugin", None) is not None
-                     and n.target.plugin.id == pid, "Plugins", width=width)
+                     and n.target.plugin.id == pid, "Skills", width=width)
 
 
 def goto_name(app, name, width=120):
@@ -305,6 +314,9 @@ class FakeSources:
     def agents(self):
         return self.agents_result if self.agents_result is not None else self.data["agents"]
 
+    def own_pids(self, now=None):
+        return set()   # the fake runs no claude command
+
     def session_files(self):
         out = {}
         for p in glob.glob(self.fx.path(".claude", "sessions", "*.json")):
@@ -322,7 +334,8 @@ class FakeSources:
     # Pure file readers: use the real implementations against the fake HOME.
     def __getattr__(self, name):
         if name in ("marketplaces", "installed_records", "plugin_json_version",
-                    "listing_descriptions", "listing_aliases", "last_full_listing_time",
+                    "listing_descriptions", "listing_aliases", "last_full_listing_time", "last_record_time",
+                    "cleared_from", "disabled_mcp_servers",
                     "transcript_version", "claude_executable",
                     "bundled_evidence", "bundled_evidence_pairs", "bundled_elsewhere",
                     "latest_transcript",
@@ -330,7 +343,8 @@ class FakeSources:
                     "dir_transcripts", "newest_transcripts", "current_version",
                     "version_older", "transcript_project_dir", "versions_dir",
                     "scoped_installs", "last_plugin_reload", "invoked_skills", "transcript_titles",
-                    "plugin_agents", "loaded_agents", "user_agents", "project_agents"):
+                    "plugin_agents", "loaded_agents", "user_agents", "project_agents",
+                    "tilde", "iso_time", "_is_int", "_int"):
             return getattr(sources, name)
         raise AttributeError(name)
 

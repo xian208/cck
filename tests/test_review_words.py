@@ -1,16 +1,19 @@
 """Review fixes: a session's pending agents are not counted as skills; the
-Unused plugins list leaves built-in plugins out; group rows never cut a
-code; a node with nothing expected does not read "1 of 0"; the session
+Unused plugins list leaves built-in plugins out; group lines keep every
+diff code; a node with nothing expected does not read "1 of 0"; the session
 header keeps words before it drops "MCP ok"."""
 
 import os
 import sys
 import unittest
 
+# the repository (for cck) and this folder (for helpers), so the module
+# also runs on its own
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from cck import resolve, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+from cck import cli, resolve, tui
+from cck import model as M
 
 
 def leaf(name, diff, kind="skill"):
@@ -68,18 +71,6 @@ class PendingAgentsTest(unittest.TestCase):
         out = tui._with_stale_diffs([new], [M.SessionDetail(session=old)])
         self.assertEqual(out[0].pending_agents, {"+": 0, "-": 1})
 
-    def test_attention_group_agrees(self):
-        kids = [leaf("p:%d" % i, "-") for i in range(29)] + [leaf("cs", "-", "agent")]
-        node = M.TreeNode(key="group:attention", kind="group",
-                          title="NEEDS ATTENTION (30)", children=kids)
-        out = tui.snode_panel(node, 117)
-        self.assertEqual(out[1], ("! restart drops 29 skills and 1 agent: the settings "
-                                  "changed since the session started", "warn"))
-        only = M.TreeNode(key="plugin:cs", kind="group", title="cs",
-                          children=[leaf("cs", "-", "agent")])
-        self.assertTrue(tui.snode_panel(only, 117)[1][0].startswith(
-            "! /reload-plugins or a restart drops 1 agent"))
-
 
 class UnusedBuiltinTest(unittest.TestCase):
     def state(self, pid, **kw):
@@ -93,73 +84,14 @@ class UnusedBuiltinTest(unittest.TestCase):
         synced = self.state("lk@acct", synced=True)
         self.assertEqual(resolve.unused_from_states([user, builtin, synced]), [user])
 
-    def test_tool_panel_says_built_in(self):
-        out = tui.unused_tool_panel([], 0, 0, 117)
-        self.assertIn("built-in", " ".join(t for t, _ in out))
 
-
-class AggregateNotCutTest(unittest.TestCase):
-    def node(self):
+class DiffCountsTest(unittest.TestCase):
+    def test_cli_keeps_all(self):
         kids = ([leaf("a%d" % i, "-") for i in range(30)] + [leaf("q", "?")]
                 + [leaf("n%d" % i, "n/c") for i in range(16)])
-        return M.TreeNode(key="group:attention", kind="group", title="A", children=kids)
-
-    def test_narrow_keeps_whole_codes(self):
-        self.assertEqual(tui._aggregate(self.node(), 8), "-30 ?1 \u2026")
-        self.assertEqual(tui._aggregate(self.node(), 16), "-30 ?1 n/c16")
+        self.assertTrue(cli._count_line("A", kids).endswith("  -30 ?1 n/c16"))
         kids = [leaf("a", "+"), leaf("b", "+"), leaf("c", "-"), leaf("d", "n/c")]
-        node = M.TreeNode(key="g", kind="group", title="g", children=kids)
-        self.assertEqual(tui._aggregate(node, 8), "+2-1n/c1")   # all fit unspaced
-
-    def test_cli_width_keeps_all(self):
-        self.assertEqual(tui._aggregate(self.node(), None), "-30 ?1 n/c16")
-
-
-class NothingExpectedTest(unittest.TestCase):
-    def test_agents_none_expected(self):
-        node = M.TreeNode(key="plugin:cs", kind="plugin", title="cs",
-                          children=[leaf("cs", "-", "agent")], loaded=0, expected=0,
-                          agents_loaded=1, agents_expected=0)
-        self.assertEqual(tui._count_words(node), "1 agent loaded, none expected")
-
-    def test_mixed_over(self):
-        kids = [leaf("s", "-"), leaf("cs", "-", "agent")]
-        node = M.TreeNode(key="plugin:c", kind="plugin", title="c", children=kids,
-                          loaded=2, expected=0, agents_loaded=1, agents_expected=0)
-        self.assertEqual(tui._count_words(node),
-                         "2 skills loaded, none expected; 1 agent loaded, none expected")
-        node = M.TreeNode(key="group:plugins", kind="group", title="P", children=kids,
-                          loaded=52, expected=39, agents_loaded=4, agents_expected=3)
-        self.assertEqual(tui._count_words(node),
-                         "52 skills loaded, 39 expected; 4 agents loaded, 3 expected")
-
-    def test_unchanged(self):
-        kids = [leaf("s", ""), leaf("cs", "", "agent")]
-        node = M.TreeNode(key="plugin:c", kind="plugin", title="c", children=kids,
-                          loaded=2, expected=2, agents_loaded=1, agents_expected=1)
-        self.assertEqual(tui._count_words(node), "skills 2 of 2, agents 1 of 1 loaded")
-        node = M.TreeNode(key="plugin:c", kind="plugin", title="c", children=[leaf("s", "")],
-                          loaded=1, expected=2)
-        self.assertEqual(tui._count_words(node), "1 of 2 skills loaded")
-
-
-class HeaderWordsTest(unittest.TestCase):
-    def test_drops_mcp_ok_before_abbreviating(self):
-        exp = M.ExpectedSkills(cwd="/x", skills=[M.Skill(name="e%d" % i, short="e%d" % i)
-                                                for i in range(49)])
-        loaded = (["e%d" % i for i in range(49)] + ["b%d" % i for i in range(15)] + ["o"])
-        d = M.SessionDetail(
-            session=M.Session(session_id="s", short_id="s", cwd="/x",
-                              pending={"+": 6, "-": 0, "?": 1}),
-            loaded=loaded, expected=exp, bundled={"b%d" % i: "" for i in range(15)},
-            not_compared=[], mcp=M.McpStatus(pending=[], failed=[]))
-        full = ("loaded 65 (49 expected + 15 bundled + 1 other), restart adds 6, "
-                "1 source not found")
-        self.assertEqual(tui.session_summary(d, 200), full + ", MCP ok")
-        self.assertEqual(tui.session_summary(d, 84), full)
-        # MCP trouble is kept over the long words
-        d.mcp = M.McpStatus(pending=[], failed=["srv"])
-        self.assertIn("MCP: 1 failed", tui.session_summary(d, 90))
+        self.assertTrue(cli._count_line("g", kids).endswith("  +2 -1 n/c1"))
 
 
 if __name__ == "__main__":

@@ -12,13 +12,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import goto, run, select_item  # noqa: E402
-from test_inventory import (EMAIL, UNK, InvBase, _compact, _private, _reply,  # noqa: E402
-                            find)
-from cck import inventory as I  # noqa: E402
-from cck import model as M  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
+import fixtures as F
+from helpers import goto, run, select_item
+from test_inventory import EMAIL, UNK, InvBase, _compact, _private, find
+
+from cck import inventory as I
+from cck import model as M
+from cck import resolve, sources, tui
 
 RESULT_SECRET = "SECRET-tool-result-text-91ab"
 PROMPT_SECRET = "SECRET-user-prompt-text-2c7d"
@@ -142,7 +142,7 @@ class ReaderTest(ConvBase):
         try:
             sources.reset_memo()
             sources.conversation(t)
-            sources.hook_run_counts(t)
+            sources.hook_scan(t)[1]
         finally:
             sources.json.loads = real
         self.assertTrue(parsed)
@@ -452,7 +452,7 @@ class TuiTest(ConvBase):
         goto(app, "Conversation", "Context over time", width=w)
         app.handle_key("enter")
         app.render(self.H, w)
-        keys = lambda: [r["key"] for r in app.right_rows(w)  # noqa: E731
+        keys = lambda: [r["key"] for r in app.right_rows(w)
                         if r["kind"] == "node"]
         oldest = keys()
         self.assertIn("turn\u25b2", app.render(self.H, w)[4])
@@ -477,7 +477,7 @@ class TuiTest(ConvBase):
         # Largest tool results: its own sort; still in context stays first
         goto(app, "Conversation", "Largest tool results", width=w)
         app.handle_key("enter")
-        names = lambda: [r["node"].name for r in app.right_rows(w)  # noqa: E731
+        names = lambda: [r["node"].name for r in app.right_rows(w)
                          if r["kind"] == "node"]
         self.assertEqual(names(), ["notion-fetch (Notion)", "Grep src", "Read app.py", "Bash"])
         app.handle_key("S")
@@ -518,7 +518,7 @@ class FixesTest(InvBase):
                        hookCount=1, hookInfos=[{"command": "command hook 1"}])
         side = dict(summary, isSidechain=True)
         t = self.write_session([summary, dict(summary, uuid="u-31"), side])
-        got = sources.hook_run_counts(t)
+        got = sources.hook_scan(t)[1]
         self.assertEqual(got["events"]["Stop"], 2)
         inv = self.session()
         stop = [n for n in find(inv, "hooks").children if n.name.startswith("Stop ")]

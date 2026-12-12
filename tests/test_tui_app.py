@@ -13,11 +13,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import ROOT, Base, goto, select_item, st  # noqa: E402
-from cck import tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import ROOT, Base, goto, goto_plugin, select_item, st
 
+from cck import model as M
+from cck import tui
 
 W, H = 80, 24
 
@@ -51,8 +51,9 @@ class AppRenderTest(SharedHomeApp, unittest.TestCase):
         self.assertIn("SESSIONS", text)
         # the right pane: what it is, the context, the point, the columns
         self.assertIn("Project · home · ~", text)
-        self.assertRegex(text, r"│   name +state +\u25bctokens")
-        self.assertIn("Plugins (10)", text)
+        self.assertRegex(text, r"│    name +state +\u25bctokens")
+        self.assertIn("Skills (9)", text)
+        self.assertNotIn("Plugins (", text)     # plugins: Switches and the Skills rows
         self.assertIn("tokens at start: not measured", text)   # why, never "unk"
         # home: the panel says what it is, the point, then facts (e: in full)
         self.assertIn("~  \u00b7  home", text)
@@ -97,42 +98,6 @@ class AppRenderTest(SharedHomeApp, unittest.TestCase):
         a.handle_key("q")
         self.assertTrue(a.done)
 
-    def test_session_detail(self):
-        a = self.app
-        while a.current() is None or a.current()["kind"] != "session" or \
-                a.current()["session"].session_id != F.SID_BG:
-            a.handle_key("down")
-        text = self.check(a.render(H, W))
-        self.assertIn("Session · hpcjudge-deploy-systemtest-prep", text)
-        self.assertIn("state", text)
-        self.assertIn("t tmux", text)            # keys for a session in the list
-        self.assertIn("Needs attention (", text)
-        self.assertIn("! ", text.split("\n")[3])   # line 3: the point, in warn
-        # the session's skill summary is still made for the CLI and e
-        self.assertIn("loaded 9 (7 exp + 1 bndl + 1 other), restart drops 2",
-                      tui.session_summary(a.current_detail(), 60))
-        # the bottom panel: name, state, folder; the restart; MCP trouble and id
-        panel = [x.strip("│ ") for x in text.split("├")[1].splitlines()[1:4]]
-        self.assertEqual(panel[0], "hpcjudge-deploy-systemtest-prep  ·  blocked  ·  "
-                         "~/service/hpc-arena-server")
-        self.assertEqual(panel[1], "! restart to apply the settings: drops 2 skills")
-        self.assertTrue(panel[2].startswith("MCP: 1 pending, 1 failed  ·  background"),
-                        panel)
-        self.assertIn("MCP: 1 pending, 1 failed", tui.session_summary(a.current_detail()))
-        self.assertIn("mcp: 1 pend 1 fail", tui._session_summary(a.current_detail(), True))
-        a.handle_key("t")
-        text = self.check(a.render(H, W))
-        self.assertIn("tmux info", text)
-        a.handle_key("x")
-        a.handle_key("enter")
-        self.assertEqual(a.focus, "right")
-        self.assertEqual(a.selected_row()["node"].name, "Needs attention")
-        a.handle_key("enter")
-        self.assertEqual(a.selected_row()["kind"], "node")
-        self.assertTrue(a.selected_row()["node"].attention)
-        a.handle_key("e")
-        self.assertIn("explain", self.check(a.render(H, W)))
-
     def test_sizes_never_overflow(self):
         a = self.app
         for h, w in [(24, 80), (14, 60), (13, 59), (5, 20), (1, 1), (50, 200), (30, 100)]:
@@ -175,12 +140,12 @@ class LiveTmuxRegressionTest(SharedHomeApp, unittest.TestCase):
         self.goto_session(F.SID_HOME)
         a = self.app
         self.assertIn("Session · ubuntu-77 · ~", a.right_title(120))
-        self.assertTrue(a.detail_text(400).startswith("ubuntu-77  ·  busy  ·  ~ "),
+        self.assertTrue(a.detail_text(400).startswith("ubuntu-77  ·  busy  ·  ~  ·  Claude Code "),
                         a.detail_text(400))
         self.assertNotIn("7a1c0de2", a.detail_text(400))   # no id on screen
         # a background session is named too (claude agents)
         select_item(a, "session", lambda it: it["session"].session_id == F.SID_BG)
-        self.assertIn("Session · hpcjudge-deploy-systemtest-prep · ~/service/hpc-arena-server",
+        self.assertIn("Session · hubstore-deploy-systemtest-prep · ~/service/hub-store-server",
                       a.right_title(120))
 
     def test_search_shows_the_end_of_a_long_query(self):
@@ -303,33 +268,11 @@ class LiveTmuxRegressionTest(SharedHomeApp, unittest.TestCase):
         self.assertIn("nothing here matches 'zzzz'", text)
 
     def test_narrow_plugin_table_keeps_src(self):
-        # The plugin table (Unused plugins) keeps its source column.
-        a = self.app
-        select_item(a, "tool", lambda it: it["tool"] == "unused")
-        text = self.check(a.render(14, 60), 14, 60)     # 38 columns: codes
-        self.assertRegex(text, r" src +│")
-        text = self.check(a.render(16, 78), 16, 78)     # 51 columns: words
-        self.assertRegex(text, r" source *│")
+        # The plugin table keeps its source column.
         for rw in range(36, 120):
-            self.assertTrue(tui.plugin_header(rw).rstrip().endswith(
-                "source" if tui.is_wide(rw) else "src"), rw)
+            self.assertTrue(tui.plugin_header(rw).rstrip().endswith("src"), rw)
             self.assertEqual(tui.dwidth(tui.plugin_row_text(st(), rw)), rw)
             self.assertTrue(tui.plugin_row_text(st(), rw).rstrip().endswith("user"), rw)
-
-    def test_skill_rows_align_with_plugin_rows(self):
-        rw = 53
-        sk = M.Skill(name="design:accessibility-review", short="accessibility-review",
-                     usage=M.Usage(count=3))
-        row = tui.skill_row_text(sk, rw, M.LAYER_USER)
-        prow = tui.plugin_row_text(st(count=48), rw)
-        self.assertIn("accessibility-review ", row)          # was "accessibility-…"
-        self.assertEqual(row.index("3x") + 2, prow.index("48x") + 3)
-        self.assertEqual(row.rstrip()[-4:], "user")
-        self.assertEqual(len(row), rw)
-        ov = M.Skill(name="a:b", short="b", override_ignored="off")
-        self.assertIn("(ignored off)", tui.skill_row_text(ov, rw, "user"))
-        for w in (20, 38, 53, 77, 117):
-            self.assertEqual(tui.dwidth(tui.skill_row_text(ov, w, "user")), w)
 
     def test_keys_fit_at_minimum_width(self):
         a = self.app
@@ -367,7 +310,7 @@ class LiveTmuxRegressionTest(SharedHomeApp, unittest.TestCase):
 
     def test_wide_left_pane(self):
         text = self.check(self.app.render(40, 120), 40, 120)
-        self.assertIn("~/service/hpc-arena-server", text)
+        self.assertIn("~/service/hub-store-server", text)
 
 
 # actionable counts come first and survive an 80-column pane
@@ -393,7 +336,7 @@ class PageKeysTest(Base):
         self.assertEqual(app.overlay_top, app._overlay_max)
         app.handle_key("g")
         self.assertEqual(app.overlay_top, 0)
-        app.handle_key(" ")
+        app.handle_key(" ")                         # space pages in an overlay
         page = app.overlay_top
         self.assertGreater(page, 1)
         app.handle_key("pgdn")
@@ -442,7 +385,7 @@ class PageKeysTest(Base):
 
     def test_help_covers_round2_views(self):
         text = "\n".join(tui.HELP_TEXT)
-        for k in ("Tools (left pane", "Unused plugins", "Disk usage", "  x  ",
+        for k in ("Tools (left pane", "Switches", "Disk usage", "  x  ",
                   "    Hooks  ", "    MCP servers  ", "    System  ", "    Agents  ",
                   "claude purge", "only y deletes", "Right pane"):
             self.assertIn(k, text)
@@ -523,7 +466,7 @@ class AsciiTerminalTest(unittest.TestCase):
         for loc, want in (("C", "True"), ("C.UTF-8", "False")):
             env.update(LC_ALL=loc, LANG=loc)
             out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
-                                 capture_output=True, text=True).stdout.strip()
+                                 capture_output=True, check=False, text=True).stdout.strip()
             self.assertEqual(out, want, loc)
 
 
@@ -558,14 +501,14 @@ class UxTest(SharedHomeApp, unittest.TestCase):
     def test_detail_panel_says_what_and_why(self):
         a = self.app
         a.handle_key("tab")
-        goto(a, "Plugins", "superpowers")
+        goto_plugin(a, F.SUPERPOWERS)        # its row under Skills
         lines = a.render(H, W)
         n = tui.detail_rows(H)
         panel = [ln[2:-1].rstrip() for ln in lines[-n - 3:-3]]
         self.assertEqual(len(panel), 3)
         # what it is, then the key point: its state
-        self.assertTrue(panel[0].startswith("superpowers  \u00b7  "), panel)
-        self.assertEqual(panel[1], "on in user settings, on here")
+        self.assertTrue(panel[0].startswith("plugin superpowers"), panel)
+        self.assertEqual(panel[1], "on, 2 skills")
         self.assertEqual(a._panel_roles[:2], ["head", None])
         for ln in a.detail_lines(40, 3):
             self.assertLessEqual(tui.dwidth(ln), 40)
@@ -592,7 +535,8 @@ class UxTest(SharedHomeApp, unittest.TestCase):
         # every level is sorted by tokens; Needs attention first when there
         names = [r["node"].name for r in rows if r["kind"] == "node"]
         self.assertEqual(names[0], "Needs attention")
-        self.assertIn("Plugins", names)
+        self.assertIn("Skills", names)
+        self.assertNotIn("Plugins", names)
         a.render(H, W)
         self.assertIsNone(a.dim_highlight(H, W))
         a.handle_key("tab")

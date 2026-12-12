@@ -5,15 +5,15 @@ instructions or agent descriptions."""
 
 import json
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 SECRET = "SECRET-claude-md-77e1"
 AGENT_SECRET = "SECRET-agent-line-4c2d"
@@ -59,7 +59,7 @@ class ContextBase(Base):
             f.write("- note\n")
         self.t = self.fx.transcript(self.home, F.SID_HOME)
         with open(self.t, "a", encoding="utf-8") as f:
-            for rec in [
+            f.writelines(json.dumps(rec) + "\n" for rec in [
                 # before a compaction: an older, longer CLAUDE.md and the memory
                 _instructions([(self.md, "Project", "old " * 500),
                                (self.mem, "AutoMem", "- note")], self.home, 900),
@@ -67,8 +67,7 @@ class ContextBase(Base):
                 _agents([], ["old-agent"], False, self.home, 902),
                 # resent after the compaction: the last one counts
                 _instructions([(self.md, "Project", CLAUDE_MD.strip())], self.home, 903),
-            ]:
-                f.write(json.dumps(rec) + "\n")
+            ])
         self.changed()
 
     def kinds(self, parts):
@@ -119,7 +118,7 @@ class ResolveTest(ContextBase):
 
     def test_unchanged(self):
         rows = resolve.context_table(self.t)
-        k, src, chars, now = self.row(rows, "CLAUDE.md")
+        _k, src, chars, now = self.row(rows, "CLAUDE.md")
         self.assertEqual((src, chars, now), (self.md, len(CLAUDE_MD.strip()),
                                              len(CLAUDE_MD.strip())))
         self.assertIsNone(self.row(rows, "skills")[3])
@@ -148,7 +147,7 @@ class ResolveTest(ContextBase):
         row = self.row(resolve.context_table(self.t), "CLAUDE.md")
         self.assertEqual(row[3], len(CLAUDE_MD.strip()) + len("\none more rule"))
         self.assertTrue(resolve.context_changed(row))
-        code, out = run(["context", F.SID_HOME[:8]])
+        _code, out = run(["context", F.SID_HOME[:8]])
         line = next(x for x in out.splitlines() if x.startswith("CLAUDE.md"))
         self.assertIn("changed", line)
         app = TuiTest.session_app(self)
@@ -178,7 +177,7 @@ class CliTest(ContextBase):
         self.assertEqual(data["total"], sum(p["chars"] for p in data["parts"]))
 
     def test_cli_sorted_and_unchanged(self):
-        code, out = run(["context", F.SID_HOME[:8]])
+        _code, out = run(["context", F.SID_HOME[:8]])
         lines = out.splitlines()
         i = next(i for i, x in enumerate(lines) if x.startswith("kind"))
         body = []

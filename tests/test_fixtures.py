@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
+import fixtures as F
 
 
 class FixtureTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class FixtureTest(unittest.TestCase):
         if mode:
             env["FAKE_CLAUDE_MODE"] = mode
         return subprocess.run([self.fx.claude_bin] + list(args), cwd=cwd or self.fx.home,
-                              env=env, capture_output=True, text=True, timeout=10)
+                              env=env, capture_output=True, check=False, text=True, timeout=10)
 
     def test_layout(self):
         fx = self.fx

@@ -1,0 +1,14 @@
+# cck's lint settings. Without this file ruff uses its own (broad) defaults.
+# cck runs on the system python3, so no syntax newer than 3.9.
+target-version = "py39"
+
+[lint]
+ignore = [
+    "UP031",   # "%" formatting is cck's style throughout
+    "UP032",   # likewise (no f-strings required)
+    "ISC004",  # long strings split over lines inside lists and tuples, on purpose
+    "RUF015",  # [x for ...][0] reads plainly; an IndexError there is a bug to see
+    "BLE001",  # broad excepts are deliberate and commented (a UI must keep running)
+    "C408",    # dict(...) calls where they read better
+    "FA100",   # typing.Optional is fine on 3.9; no __future__ import needed
+]

@@ -4,7 +4,6 @@ MCP instruction text is never shown or kept, and .credentials.json is never
 opened."""
 
 import builtins
-import json
 import os
 import sys
 import unittest
@@ -12,10 +11,15 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
+
+
+def project_mcp(d):
+    return [e["name"] for e in sources.project_mcp_entries(d)]
 
 
 def by_name(rows):
@@ -43,7 +47,7 @@ class SourcesTest(Base):
             self.assertEqual(row[2], "unk")   # not "·": the cache could not be read
 
     def test_mcp_json_disabled_filtered(self):
-        names = sources.project_mcp(self.server)
+        names = project_mcp(self.server)
         self.assertIn("pg", names)
         self.assertIn(F.MCP_LOCAL, names)
         self.assertIn("newdb", names)        # not answered yet: still listed
@@ -53,13 +57,13 @@ class SourcesTest(Base):
         self.assertIn("not approved", rows["newdb"][1])
         self.assertNotIn("not approved", rows["pg"][1])
         # A project with no .mcp.json and no servers of its own.
-        self.assertEqual(sources.project_mcp(self.runner), [F.MCP_USER])
+        self.assertEqual(project_mcp(self.runner), [F.MCP_USER])
 
     def test_mcp_json_disabled_in_settings(self):
         self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
                             disabledMcpjsonServers=["pg"])
         self.changed()
-        self.assertNotIn("pg", sources.project_mcp(self.server))
+        self.assertNotIn("pg", project_mcp(self.server))
 
     def test_instruction_names(self):
         t = self.fx.transcript(self.home, F.SID_HOME)

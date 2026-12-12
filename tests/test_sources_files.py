@@ -15,10 +15,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import LISTING_AT, ROOT, Base, run, run_json  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import LISTING_AT, ROOT, Base, run, run_json
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 
 class PathsTest(Base):
@@ -370,47 +371,6 @@ class InitialWithoutNamesTest(Base):
         self.assertEqual(sources.loaded_skills(p), ["x", "y"])
 
 
-# MCP keys come from the last record that has them
-class McpStatusTest(Base):
-    def write_transcript(self, records):
-        path = self.fx.transcript(self.home, F.SID_HOME)
-        F._write_jsonl(path, records)
-        self.changed()
-        return path
-
-    def delta(self, n, **keys):
-        rec = F._mcp_delta([], [], self.home, F.SID_HOME, n)
-        for k in ("pendingMcpServers", "failedMcpServers"):
-            rec["attachment"].pop(k)
-        rec["attachment"].update(keys)
-        return rec
-
-    def test_key_from_earlier_record(self):
-        path = self.write_transcript([self.delta(1, pendingMcpServers=["design"]),
-                                      self.delta(2), self.delta(3)])
-        m = sources.mcp_status(path)
-        self.assertEqual(m.pending, ["design"])
-        self.assertIs(m.failed, M.UNKNOWN)
-        d = M.SessionDetail(session=M.Session("s", "s", self.home), mcp=m)
-        self.assertEqual(tui.fmt_mcp(m), "mcp: 1 pend unk fail")
-        self.assertIn("failed: unknown", tui.mcp_text(d))
-
-    def test_no_key_anywhere_is_unknown_not_ok(self):
-        path = self.write_transcript([self.delta(1), self.delta(2)])
-        m = sources.mcp_status(path)
-        self.assertIs(m.pending, M.UNKNOWN)
-        self.assertIs(m.failed, M.UNKNOWN)
-        self.assertEqual(tui.fmt_mcp(m), "mcp unknown")
-
-    def test_later_empty_list_wins(self):
-        path = self.write_transcript([self.delta(1, pendingMcpServers=["design"],
-                                                 failedMcpServers=[]),
-                                      self.delta(2, pendingMcpServers=[])])
-        m = sources.mcp_status(path)
-        self.assertEqual((m.pending, m.failed), ([], []))
-        self.assertEqual(tui.fmt_mcp(m), "mcp ok")
-
-
 # listing lines with an alias
 class AliasListingTest(Base):
     def test_regex(self):
@@ -496,7 +456,7 @@ class TranscriptSpecialFileTest(Base):
                      ["explain", "simplify", "--dir", self.server],
                      ["search", "simplify", "--dir", self.server]):
             r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "cck")] + argv,
-                               env=env, capture_output=True, text=True, timeout=60,
+                               env=env, capture_output=True, check=False, text=True, timeout=60,
                                stdin=subprocess.DEVNULL)
             self.assertEqual(r.returncode, 0, (argv, r.stderr))
             out[argv[0]] = r.stdout
@@ -540,6 +500,41 @@ class ReadOnlyTest(Base):
             argv = tuple(call["argv"])
             self.assertTrue(argv in allowed or (len(argv) == 3 and argv[:2] ==
                                                 ("plugin", "details")), argv)
+
+
+class McpStatusTest(Base):
+    def write_transcript(self, records):
+        path = self.fx.transcript(self.home, F.SID_HOME)
+        F._write_jsonl(path, records)
+        self.changed()
+        return path
+
+    def delta(self, n, **keys):
+        rec = F._mcp_delta([], [], self.home, F.SID_HOME, n)
+        for k in ("pendingMcpServers", "failedMcpServers"):
+            rec["attachment"].pop(k)
+        rec["attachment"].update(keys)
+        return rec
+
+    def test_key_from_earlier_record(self):
+        path = self.write_transcript([self.delta(1, pendingMcpServers=["design"]),
+                                      self.delta(2), self.delta(3)])
+        m = sources.mcp_status(path)
+        self.assertEqual(m.pending, ["design"])
+        self.assertIs(m.failed, M.UNKNOWN)
+
+    def test_no_key_anywhere_is_unknown_not_ok(self):
+        path = self.write_transcript([self.delta(1), self.delta(2)])
+        m = sources.mcp_status(path)
+        self.assertIs(m.pending, M.UNKNOWN)
+        self.assertIs(m.failed, M.UNKNOWN)
+
+    def test_later_empty_list_wins(self):
+        path = self.write_transcript([self.delta(1, pendingMcpServers=["design"],
+                                                 failedMcpServers=[]),
+                                      self.delta(2, pendingMcpServers=[])])
+        m = sources.mcp_status(path)
+        self.assertEqual((m.pending, m.failed), ([], []))
 
 
 if __name__ == "__main__":

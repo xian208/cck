@@ -9,11 +9,20 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import (LISTING_AT, LK_SKILLS, Base, explained, goto, goto_node,  # noqa: E402
-                     run, select_item)
-from cck import resolve, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import (
+    LISTING_AT,
+    LK_SKILLS,
+    Base,
+    explained,
+    goto,
+    goto_node,
+    run,
+    select_item,
+)
+
+from cck import model as M
+from cck import resolve, tui
 
 
 class RenderTest(Base):
@@ -39,9 +48,10 @@ class RenderTest(Base):
             app = self.app_at(F.SID_HOME)
             lines = self.check(app, h, w)
             text = "\n".join(lines)
-            self.assertRegex(lines[4], r"│   name +state +\u25bctokens")
-            self.assertIn("▸  Needs attention (4)", text)       # selected: highlight only, fold mark kept
-            self.assertIn("▸  Skills (", text)
+            self.assertRegex(lines[4], r"│    name +state +\u25bctokens")
+            # selected: highlight only, fold mark kept (then its switch mark)
+            self.assertRegex(text, "▸.. Needs attention \\(4\\)")
+            self.assertRegex(text, "▸.. Skills \\(")
             self.assertRegex(text, r"! restart(: adds 2 skills, drops 1 skill; 1 to check|"
                                    r" needed: adds 2 skills, drops 1 skill; check: 1 plugin "
                                    r"not installed)")
@@ -71,20 +81,22 @@ class RenderTest(Base):
         app = self.app_at(F.SID_BG)
         row = self.select(app, "Skills", "frontend-design", "frontend-design")
         lines = app.detail_lines(117, 3)
-        # what it is: the short name, its plugin, its state
-        self.assertEqual(lines[0], "frontend-design  \u00b7  frontend-design  \u00b7  loaded")
-        # the point: a restart drops it, and why
-        self.assertTrue(lines[1].startswith("! restart drops it: plugin "), lines)
+        # what it is: the short name, its plugin
+        self.assertEqual(lines[0], "skill frontend-design  \u00b7  in frontend-design")
+        # the point: a restart drops it, then its state and why
+        self.assertTrue(lines[1].startswith("! off here, but this session still has it (a "
+                                            "restart drops it)"), lines)
         self.assertEqual(app._panel_roles[1], "warn")
-        # what it does, dim
-        self.assertIn("Guidance for distinctive", lines[2])
+        self.assertIn("plugin frontend-design@claude-plugins-official is off here", lines[2])
+        # what it does, dim (when there is room for it)
+        self.assertIn("Guidance for distinctive", app.detail_lines(160, 3)[2])
         self.assertNotIn("(no description)", " ".join(lines))
         self.assertIn("off here, still loaded: restart", row["text"])   # in the columns
         app.handle_key("e")
         self.assertIn("Session: dropped by a restart", " ".join(app.overlay[1]))
         app.overlay = None
-        self.select(app, "Plugins", "superpowers")
-        self.assertTrue(app.detail_text(400).startswith("superpowers  \u00b7  "))
+        self.select(app, "Skills", "superpowers")       # the plugin's row
+        self.assertTrue(app.detail_text(400).startswith("plugin superpowers"))
         self.select(app, "Needs attention")
         app.handle_key("e")
         text = " ".join(app.overlay[1])
@@ -99,9 +111,9 @@ class RenderTest(Base):
         app.handle_key("e")
         self.assertIn("What it does: " + long, app.overlay[1])
         app.overlay = None
-        self.select(app, "Plugins", "superpowers")
+        self.select(app, "Skills", "superpowers")       # the plugin's row
         app.handle_key("e")
-        self.assertTrue(any(x.startswith("State: on, loaded") for x in app.overlay[1]))
+        self.assertTrue(any(x.startswith("State: 2 loaded") for x in app.overlay[1]))
         app.overlay = None
         self.select(app, "Skills", "frontend-design", "frontend-design")
         app.handle_key("e")
@@ -142,7 +154,7 @@ class RenderTest(Base):
         app.status = ""
         app.handle_key("left")                  # top level: back to the list
         self.assertEqual(app.focus, "left")
-        self.assertIn("t tmux", app.keys_text(120))
+        self.assertIn("t go to pane", app.keys_text(120))
 
     def test_search_opens_matches(self):
         app = self.app_at(F.SID_HOME)
@@ -162,27 +174,14 @@ class RenderTest(Base):
         self.assertEqual("▾▸".translate(tui.BOX_ASCII), "v>")
 
 
-class AttentionExplainTest(Base):
-    """Bugs found driving the real UI in tmux."""
-
-    def test_attention_explain_has_one_blank_line(self):
-        leaf = M.TreeNode(key="skill:p:a", kind="skill", title="p:a", src=M.LAYER_USER,
-                          diff="+", reason="loaded although off.")
-        node = M.TreeNode(key="group:attention", kind="group",
-                          title="NEEDS ATTENTION (1)", children=[leaf])
-        lines = tui.node_lines(node)
-        self.assertNotIn(["", ""], [lines[i:i + 2] for i in range(len(lines) - 1)])
-        self.assertEqual(lines[2:4], ["", "Needs attention:"])
-
-
 class ProjectViewDescriptionTest(Base):
     def test_plugin_and_skill_rows(self):
         app = tui.App(self.server)
         select_item(app, "project", lambda it: it["project"].path == self.server)
-        goto(app, "Plugins", "frontend-design")
+        goto(app, "Skills", "frontend-design")    # the plugin's row
         bar = app.detail_text(400)
-        self.assertTrue(bar.startswith("frontend-design  \u00b7  "), bar)
-        self.assertIn("turned off here", bar)   # the key point of the panel
+        self.assertTrue(bar.startswith("plugin frontend-design"), bar)
+        self.assertIn("off here", bar)          # the key point of the panel
         app.handle_key("e")   # in full
         self.assertIn("turned off here", " ".join(app.overlay[1]))
         app.overlay = None
@@ -192,23 +191,6 @@ class ProjectViewDescriptionTest(Base):
         self.assertIsNotNone(app.panel(117))
         app.handle_key("left")
         self.assertEqual(app.selected_row()["node"].kind, "plugin")
-
-
-# a "-" row is not expected
-class DisappearingBundledRowTest(Base):
-    def test_exp_no_on_minus_rows(self):
-        d = self.detail(F.SID_HOME)
-        rows = {r["name"]: r for r in tui.session_rows(d, 48) if r["kind"] == "sskill"}
-        self.assertIn("simplify", d.bundled)
-        wide = [r["text"] for r in tui.session_rows(d, 80) if r.get("name") == "simplify"]
-        self.assertIn("- after restart", wide[0])
-        node = rows["simplify"]["node"]
-        self.assertEqual(rows["simplify"]["text"][1:4].strip(), "-")
-        self.assertEqual((node.act, node.exp), ("yes", "no"))
-        self.assertIn(" yes no  ", rows["simplify"]["text"])
-        for r in tui.session_rows(d, 48):
-            if r["kind"] == "sskill" and r["text"][1:4].strip() == "+":
-                self.assertIn(" no  yes ", r["text"])
 
 
 # session-pane filter uses the same term-AND matching as search
@@ -256,28 +238,8 @@ class NotComparedSummaryTest(Base):
         self.n = len(self.d.not_compared)
         self.assertGreaterEqual(self.n, len(LK_SKILLS))
 
-    def test_header(self):
-        full = tui.session_summary(self.d)
-        self.assertIn(", %d not compared, " % self.n, full)
-        self.assertLess(full.index("restart drops"), full.index("not compared"))
-        self.assertLess(full.index("not compared"), full.index("MCP"))
-        # the codes are the narrow fallback
-        short = tui._session_summary(self.d, True)
-        self.assertIn("%d n/c" % self.n, short)
-        words = tui._session_words(self.d, True, mcp=False, loaded=False)
-        self.assertEqual(tui.session_summary(self.d, tui.dwidth(words)), words)
-        self.assertIn("%d not compared" % self.n, words)
-        # Narrowest: MCP dropped first, n/c kept.
-        narrow = tui.session_summary(self.d, tui.dwidth(words) - 1)
-        self.assertIn("%d n/c" % self.n, narrow)
-        self.assertNotIn("mcp", narrow)
-
     def test_pending_unchanged(self):
         self.assertEqual(self.d.session.pending, resolve._count(self.d.diffs))
-
-    def test_no_not_compared_no_part(self):
-        self.d.not_compared = []
-        self.assertNotIn("not compared", tui.session_summary(self.d))
 
     def test_sessions_pane(self):
         # One line per session, no not-compared line: the count is in the
@@ -300,21 +262,7 @@ class NotComparedSummaryTest(Base):
         self.assertEqual([x["kind"] for x in items if x["kind"] in ("session", "info")],
                          ["session"])
         self.assertFalse(items[-1]["attention"])   # not compared alone: no "!"
-        self.assertEqual(tui.session_facts(s, self.home, 10),
-                         ["10 skills not compared", "folder ~"])
-
-    def test_rows_order(self):
-        # NEEDS ATTENTION comes first: every diff, then every n/c name.
-        rows = tui.session_rows(self.d, 48)   # narrow: the d column
-        self.assertEqual(rows[0]["key"], "group:attention")
-        end = next(i for i, r in enumerate(rows[1:], 1) if r["kind"] == "snode")
-        top = [r["text"][1:4].strip() for r in rows[1:end]]
-        skipped = {x.name for x in self.d.not_compared}
-        self.assertIn("n/c", top)
-        self.assertEqual(top, sorted(top, key=resolve.DIFF_ORDER.index), top)
-        self.assertEqual({r["name"] for r in rows[1:end] if r["text"][1:4] == "n/c"},
-                         skipped)
-        self.assertEqual(len(top), len(self.d.diffs) + len(skipped))
+        self.assertEqual(tui.session_facts(s, self.home), ["folder ~"])
 
 
 # the session description names the not-compared skills
@@ -360,27 +308,6 @@ class AgentRowsTest(Base):
             self.server, F.SID_BG, 901)])
         self.changed()
 
-    def test_counts_fit_columns(self):
-        d = self.detail(F.SID_BG)
-        opened = {"plugin:" + F.SUPERPOWERS: True, "group:builtin-agents": True}
-        for w in range(40, 130):
-            rows = tui.session_rows(d, w, opened)
-            for r in rows:
-                self.assertEqual(tui.dwidth(r["text"]), w, (w, r["text"]))
-            sp = [r for r in rows if r.get("key") == "plugin:" + F.SUPERPOWERS][0]
-            leaf = [r for r in rows if r.get("name") == self.SP_AGENT][0]
-            if w >= 60:
-                self.assertIn("code-reviewer", leaf["text"], (w, leaf["text"]))
-            if tui.is_wide(w):
-                self.assertIn("loaded", leaf["text"], (w, leaf["text"]))
-            if w >= 100:
-                self.assertIn("agents 1/1", sp["text"], (w, sp["text"]))
-            if tui.is_wide(w):
-                head = tui.session_header(w)
-                node = [r for r in rows if r.get("key") == "group:builtin-agents"][0]
-                self.assertEqual(node["text"].index("3/3"), head.index("state"),
-                                 (w, node["text"]))
-
     def test_render_80_and_120(self):
         for h, w in ((24, 80), (30, 120)):
             app = tui.App(self.home)
@@ -397,7 +324,9 @@ class AgentRowsTest(Base):
                       width=app._layout(h, w)[1])
             bar = app.detail_text(400)
             self.assertIn("agent", bar)
-            self.assertIn("! /reload-plugins or a restart drops it", bar)
+            self.assertIn("! off here, but this session still has it (/reload-plugins or a "
+                          "restart drops it)", bar)
+            self.assertIn("plugin frontend-design", bar)   # why
             app.handle_key("e")
             self.assertIn("dropped by /reload-plugins or a restart", " ".join(app.overlay[1]))
 

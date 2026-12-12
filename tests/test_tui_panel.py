@@ -8,8 +8,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_tui_app import SharedHomeApp  # noqa: E402
-from cck import tui  # noqa: E402
+from test_tui_app import SharedHomeApp
+
+from cck import tui
 
 H = 30
 
@@ -50,11 +51,11 @@ class ProjectPanelFunctionTest(unittest.TestCase):
         self.assertEqual(home[1], ("local settings: context7 off here", None))
 
     def test_session_needing_restart_warns(self):
-        out = tui.project_panel("~/s", "project", [("hpcjudge-deploy", True),
+        out = tui.project_panel("~/s", "project", [("hubstore-deploy", True),
                                                    ("calm", False)], ([], ["superpowers"]),
                                 [], 2, 77)
         self.assertEqual(out[0][0], "~/s  ·  project  ·  2 sessions")
-        self.assertEqual(out[1], ("! hpcjudge-deploy needs a restart", "warn"))
+        self.assertEqual(out[1], ("! hubstore-deploy needs a restart", "warn"))
         # what was the key point moves to the facts line
         self.assertEqual(out[2], ("superpowers off here  ·  2 plugin updates", "dim"))
 
@@ -78,7 +79,7 @@ class ProjectPanelFunctionTest(unittest.TestCase):
         sessions = [("a-very-long-session-name-that-goes-on-and-on-%d" % i, True)
                     for i in range(3)]
         for w in (37, 57, 77):
-            out = tui.project_panel("~/service/hpc-arena-server", "project", sessions,
+            out = tui.project_panel("~/service/hub-store-server", "project", sessions,
                                     (names, names), ["ghost-a", "ghost-b"], 4, w)
             self.assertLessEqual(len(out), 3)
             for text, _ in out:
@@ -125,14 +126,14 @@ class ProjectPanelAppTest(SharedHomeApp, unittest.TestCase):
         # it: every directory warns about it first.
         select_project(a, self.fx.projects["server"])
         panel = panel_of(a, 80)
-        self.assertEqual(panel[0], "~/service/hpc-arena-server  ·  project  ·  1 session")
+        self.assertEqual(panel[0], "~/service/hub-store-server  ·  project  ·  1 session")
         self.assertEqual(panel[1], "! ghost-plugin is in settings but not installed")
         # then, dim, the other thing to do and how its settings differ
-        self.assertEqual(panel[2], "hpcjudge-deploy-systemtest-prep needs a restart"
+        self.assertEqual(panel[2], "hubstore-deploy-systemtest-prep needs a restart"
                                    "  \u00b7  1 on here, 1 off here")
         select_project(a, self.fx.projects["runner"])
         panel = panel_of(a, 80)
-        self.assertEqual(panel[0], "~/service/hpc-arena-runner  ·  project")
+        self.assertEqual(panel[0], "~/service/hub-store-runner  ·  project")
         # not the next project's difference (it used to leak in)
         self.assertNotIn("pyright", " ".join(panel))
         select_project(a, self.fx.home)

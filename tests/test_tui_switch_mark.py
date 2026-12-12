@@ -8,10 +8,13 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, goto_plugin, select_item  # noqa: E402
-from cck import model as M, resolve, sources, tui  # noqa: E402
-import unittest  # noqa: E402
+import unittest
+
+import fixtures as F
+from helpers import Base, each_row, goto, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 ON, OFF = "◉", "○"
 
@@ -32,33 +35,44 @@ class MarkMatchesOTest(Base):
         """What o did on the selected row: True (turns it on), False
         (turns it off) or None (refused)."""
         self.calls[:] = []
-        app.overlay, app.mcp_plan, app.toggle_plan = None, None, None
+        app.overlay, app.batch_plan, app.batch_scope_plan = None, None, None
         app._sel_lost = False
         app.handle_key("o")
         did = None
         if self.calls:
             did = self.calls[0][1]
-        elif app.mcp_plan is not None:
-            did = not app.mcp_plan["off"]
-        app.overlay, app.mcp_plan, app.toggle_plan = None, None, None
+        elif app.batch_plan is not None:
+            items = app.batch_plan["items"]
+            # a switch row: its own batch of one; a group or skill folder:
+            # every switchable row below it
+            did = items[0]["on"] if tui.node_switch(app.selected_row()["node"]) \
+                is not None else ("batch", len(items))
+        app.overlay, app.batch_plan, app.batch_scope_plan = None, None, None
         return did
 
     def check_app(self, app, width):
-        seen = {ON: 0, OFF: 0, " ": 0}
+        seen = {ON: 0, OFF: 0, " ": 0, tui.SWITCH_MIXED: 0}
         for path, row in each_row(app, width):
             if row["kind"] != "node":
                 continue
             text = row["text"]
             mark = text[1]
-            self.assertIn(mark, (ON, OFF, " "), text)
+            self.assertIn(mark, (ON, OFF, " ", tui.SWITCH_MIXED), text)
             seen[mark] += 1
             self.kinds.add((row["node"].kind, mark))
             keys = dict(app._inv_keys())
+            below = tui.switchable_below(row["node"])
+            # a group's mark is the state of the rows below it
+            self.assertEqual(mark, tui.switch_mark(tui.group_switch(row["node"]))
+                             if below else mark, text)
             self.assertEqual("o" in keys, mark != " ", (row["node"].key, keys))
             did = self.press_o(app)
-            want = {ON: False, OFF: True, " ": None}[mark]
+            want = {ON: False, OFF: True, " ": None}.get(mark)
+            if below:
+                want = ("batch", len(tui.group_targets(row["node"])))
+                self.seen_groups += 1
             self.assertEqual(did, want, (path, row["node"].key, text, app.status))
-            if mark == " ":
+            if mark == " " and not below:
                 # a row without a switch says why for that row, not a
                 # general hint about which rows o works on
                 self.assertNotIn("select one of those rows", app.status)
@@ -77,8 +91,9 @@ class MarkMatchesOTest(Base):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
         self.changed()
-        total = {ON: 0, OFF: 0, " ": 0}
+        total = {ON: 0, OFF: 0, " ": 0, tui.SWITCH_MIXED: 0}
         self.kinds = set()
+        self.seen_groups = 0
         for width in (80, 120):
             app = tui.App(self.home)
             app.render(30, width)
@@ -93,10 +108,14 @@ class MarkMatchesOTest(Base):
                 for k, v in self.check_app(app, rw).items():
                     total[k] += v
         self.assertTrue(total[ON] and total[OFF] and total[" "], total)
+        self.assertTrue(self.seen_groups)
+        # the MCP group has Notion off and the others on
+        self.assertIn(("group", tui.SWITCH_MIXED), self.kinds)
         # plugins (and their Skills owners) all three ways; servers on and
         # off here (no mark: test_unreadable_off_list_means_no_mark)
-        for want in [("plugin", m) for m in (ON, OFF, " ")] + [("server", ON),
-                                                                ("server", OFF)]:
+        for want in [("plugin", m) for m in (ON, OFF, " ")] + [
+                ("server", ON), ("server", OFF), ("skill", ON), ("skill", OFF),
+                ("skill", " ")]:
             self.assertIn(want, self.kinds)
 
     def test_unreadable_off_list_means_no_mark(self):
@@ -130,46 +149,42 @@ class MarkTextTest(Base):
         app.render(30, 120)
         return app
 
-    def test_plugins_group_80_and_120(self):
+    def test_switches_rows_80_and_120(self):
+        # The Plugins group is gone: every plugin o can switch is a row of
+        # TOOLS -> Switches, with the same switch mark.
         for width in (80, 120):
-            app = self.app_at(self.home)
+            app = tui.App(self.home)
+            select_item(app, "tool", lambda it: it["tool"] == "switches")
+            app.sw_dir = self.home
+            app.expanded.add(tui.SW_FREE)
             rw = app._layout(30, width)[1]
-            lines = app.render(30, width)
-            head = goto(app, "Plugins", width=rw)
-            app.handle_key("enter")
-            texts = {r["node"].target.plugin.id: r["text"] for r in app.right_rows(rw)
-                     if r["kind"] == "node"}
-            self.assertTrue(texts[F.SUPERPOWERS].startswith(" " + ON + " superpowers"),
-                            texts[F.SUPERPOWERS])
-            self.assertTrue(texts[F.LUA].startswith(" " + OFF + " lua-lsp"), texts[F.LUA])
-            # built in, account-synced: no mark
+            app.render(30, width)
+            rows = [r for r in app.right_rows(rw) if r["kind"] == "switch"]
+            texts = {r["sw"].key: r["text"] for r in rows}
+            # the switch mark: after the v mark (and the indent of a free row)
+            mark = {r["sw"].key: r["text"][3 if r.get("free") else 1] for r in rows}
+            self.assertEqual(mark["plugin:" + F.SUPERPOWERS], ON,
+                             texts["plugin:" + F.SUPERPOWERS])
+            self.assertEqual(mark["plugin:" + F.LUA], OFF, texts["plugin:" + F.LUA])
+            # built in, account-synced: o cannot switch them, no row
             for pid in (F.EASEL, F.LEARNING_KIT):
-                self.assertEqual(texts[pid][:3], "   ", texts[pid])
-            # names are not cut and the columns line up with the header
-            lay = app._inv_lays[rw]
-            header = app.right_head(rw)
-            state_x = tui.INV_LEAD + lay["name"] + 1
-            self.assertEqual(header.index("state"), state_x, header)
+                self.assertNotIn("plugin:" + pid, texts)
             for t in texts.values():
-                self.assertNotIn("…", t[:state_x], t)
-                self.assertEqual(t[state_x - 1], " ", t)
                 self.assertEqual(tui.dwidth(t), rw)
-            self.assertTrue(head)
             for ln in app.render(30, width):
                 self.assertEqual(tui.dwidth(ln), width, ln)
 
     def test_header_clicks_line_up(self):
-        app = self.app_at(self.home)
-        rw = app._layout(30, 80)[1]
-        app.render(30, 80)
-        goto(app, "Plugins", width=rw)
-        app.handle_key("enter")
-        app.right_rows(rw)
-        header = app.right_head(rw)
-        for a, b, col in app.header_spans(rw):
-            word = {"name": "name", "state": "state", "tokens": "tokens",
-                    "note": "note"}[col]
-            self.assertIn(word, header[a:b], (col, header[a:b]))
+        app = tui.App(self.home)
+        select_item(app, "tool", lambda it: it["tool"] == "switches")
+        for width in (60, 80, 120):
+            rw = app._layout(30, width)[1]
+            app.render(30, width)
+            header = app.right_head(rw)
+            for a, b, col in app.header_spans(rw):
+                word = {"name": "name", "start": "start", "when": "use",
+                        "here": "in ", "all": "all", "sugg": "sugg"}[col]
+                self.assertIn(word, header[a:b], (col, header[a:b]))
 
     def test_skills_owners(self):
         app = self.app_at(self.home)
@@ -179,24 +194,6 @@ class MarkTextTest(Base):
                 if r["kind"] == "node"}
         self.assertEqual(rows["superpowers"][:2], tui.CLOSED_MARK + ON, rows["superpowers"])
         self.assertEqual(rows["learning-kit"][1], " ", rows["learning-kit"])
-
-    def test_unused_plugins_row(self):
-        st = M.PluginState(plugin=M.Plugin(id="x@m", name="x", marketplace="m",
-                                           version="1"),
-                           mark=M.MARK_GLOBAL, src=M.LAYER_USER, usage=M.Usage(count=0),
-                           tokens=5, skills=[], effective=True)
-        for width in (53, 85):
-            row = tui._plugin_row(st, width, False)
-            self.assertEqual(row["text"][:2], tui.CLOSED_MARK + ON, row["text"])
-            header = tui.plugin_header(width)
-            self.assertEqual(header.index("state" if tui.is_wide(width) else "st"),
-                             tui.lead(width), header)
-            self.assertEqual(row["text"].index("on"), tui.lead(width), row["text"])
-        ro = M.PluginState(plugin=st.plugin, mark=M.MARK_READONLY, src=M.LAYER_BUILTIN,
-                           usage=M.Usage(count=0), tokens=5, skills=[], effective=True)
-        self.assertEqual(tui._plugin_row(ro, 85, False)["text"][1], " ")
-        # the CLI table has no switch mark
-        self.assertTrue(tui.plugin_row_text(st, 85, words=False).startswith(" [G] "))
 
     def test_ascii_fallback(self):
         self.assertEqual((ON + OFF).translate(tui.BOX_ASCII), "+-")
@@ -223,3 +220,43 @@ class SwitchableCountTest(unittest.TestCase):
                 self.assertEqual(tui.switchable_count(g), len(marked), g.name)
                 shown = tui.state_forms(g)[0]
                 self.assertEqual("switchable" in shown, bool(marked), shown)
+            # a skill folder (no on/off itself) counts the skills below it
+            skills = next(g for g in inv.nodes if g.key == "skills")
+            folder = next(c for c in skills.children if c.kind == "source"
+                          and tui.switchable_count(c))
+            self.assertIsNone(tui.node_switch(folder))
+            self.assertIn("switchable", tui.state_forms(folder)[0])
+
+
+class GroupMarkTest(unittest.TestCase):
+    """A row o switches as a whole (a group, a skill folder) shows a
+    three-state mark: all on, all off, or some of each."""
+
+    def node(self, kind, on):
+        return M.Node(key="mcp/" + kind + str(on), name=kind, kind="skill", group="skills",
+                      actions=("o",), target=M.Skill(name=kind, short=kind),
+                      switch_on=on)
+
+    def group(self, *ons):
+        kids = [self.node("s%d" % i, on) for i, on in enumerate(ons)]
+        return M.Node(key="g", name="g", kind="source", group="skills", children=kids)
+
+    def test_states(self):
+        self.assertIs(tui.group_switch(self.group(True, True)), True)
+        self.assertIs(tui.group_switch(self.group(False, False)), False)
+        self.assertEqual(tui.group_switch(self.group(True, False)), tui.MIXED)
+        self.assertIsNone(tui.group_switch(M.Node(key="x", name="x", kind="source",
+                                                  group="skills")))
+
+    def test_row_shows_it(self):
+        lay = {"name": 20, "state": 8, "bar": 0, "note": 0}
+        for ons, mark in (((True, True), ON), ((False,), OFF),
+                          ((True, False), tui.SWITCH_MIXED)):
+            text = tui.inv_row_text(self.group(*ons), lay, 10, 60)
+            self.assertEqual(text[1], mark, text)
+
+    def test_ascii(self):
+        self.assertEqual(tui.SWITCH_MIXED.translate(tui.BOX_ASCII), "~")
+
+    def test_help(self):
+        self.assertIn(tui.SWITCH_MIXED + " some on", "\n".join(tui.HELP_TEXT))

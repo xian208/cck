@@ -1,0 +1,120 @@
+# cck
+
+English | [繁體中文](README.zh-TW.md)
+
+A terminal tool that shows what your local Claude Code has loaded, how much
+context it takes, and which sessions need a restart. You can turn plugins,
+skills and MCP servers on or off from the same screen.
+
+![cck showing a project: its context use at start, plugins, skills and MCP servers](docs/screenshot.png)
+
+(The picture shows made-up demo data.)
+
+- **What takes up context**: system prompt, skills, MCP servers, agents and
+  `CLAUDE.md`, in tokens, for a project or a session.
+- **What a session is missing**: skills and MCP servers you changed after it
+  started, and whether it runs an older Claude Code.
+- **What you could turn off**: plugins, skills and MCP servers that cost tokens
+  but are rarely used.
+- **Disk use**: old versions and old project data of Claude Code.
+
+## Install
+
+You need Linux, Python 3.9 or newer, and
+[Claude Code](https://code.claude.com/docs). cck uses no other Python packages.
+
+With [uv](https://docs.astral.sh/uv/):
+
+```
+uv tool install git+https://github.com/xian208/cck
+```
+
+Or with [pipx](https://pipx.pypa.io/):
+
+```
+pipx install git+https://github.com/xian208/cck
+```
+
+| | uv | pipx |
+|---|---|---|
+| Update | `uv tool upgrade cck` | `pipx upgrade cck` |
+| Remove | `uv tool uninstall cck` | `pipx uninstall cck` |
+
+Removing cck leaves its cache and backups in `~/.cache/cck/` and your profiles in
+`~/.config/cck/`. Delete those folders yourself if you don't want them.
+
+## Quick start
+
+Go to a project and run:
+
+```
+cck
+```
+
+Projects and sessions are on the left; details of the selected one are on the
+right. A yellow `!` marks something that needs attention. A blue line under a
+project, such as `2 plugins turned off here`, means its plugins differ from your
+user settings. That is only information.
+
+| Key | What it does |
+|---|---|
+| `j` / `k` or arrows | move |
+| `tab` | switch between left and right |
+| `enter` / `backspace` | go into a row / go back |
+| `/` | search |
+| `e` | explain the selected row |
+| `o` | turn a plugin, skill or MCP server on or off |
+| `U` | undo the last change made with `o` |
+| `R` | on a session: restart it; elsewhere: restart cck |
+| `t` | go to the session's tmux pane |
+| `?` | all keys and details |
+| `q` | quit |
+
+There are also plain commands for scripts, such as `cck sessions` and
+`cck tokens`; many take `--json`. `cck --help` lists them.
+
+## What it changes
+
+Looking around does not change your Claude Code settings. These actions do, and
+each one asks you first:
+
+| Action | What changes |
+|---|---|
+| `o` on a plugin | Claude Code's settings, through `claude plugin enable` / `disable` |
+| `o` on a skill | the project's `.claude/settings.local.json` |
+| `o` on an MCP server | `~/.claude.json`, for that folder only |
+| `u` on a plugin | updates it, through `claude plugin update` |
+| `R` on a session | stops it and starts it again with the same conversation |
+| `x` in Disk usage | deletes the selected data **for good** |
+| `p` on a remote-control session | saves a settings profile, and can add it to the project's `.claude/settings.local.json` |
+
+Before cck edits a settings file itself, it saves a copy in
+`~/.cache/cck/backup/`. These are full copies: if `~/.claude.json` holds MCP keys,
+so do they. Only your user can read them.
+
+To count tokens, cck runs Claude Code's own `/context` in the background, without
+calling a model or saving a session. In a folder you have not trusted that has its
+own Claude settings, it asks first.
+
+## Limits
+
+- Made for Linux. On macOS, finding remote-control sessions and restarting
+  sessions do not work, because they need `/proc`; the rest is untested.
+- `t` and `R` on a session need that session to run in tmux.
+- cck reads files that Claude Code does not document as stable. After a Claude
+  Code update some values may show `unknown`.
+
+## Development
+
+```
+git clone https://github.com/xian208/cck
+cd cck
+./bin/cck                               # run without installing
+python3 -m unittest discover -s tests   # tests
+ruff check .                            # lint
+python3 tools/screenshot/shoot.py       # take the picture above again
+```
+
+## License
+
+[MIT](LICENSE)

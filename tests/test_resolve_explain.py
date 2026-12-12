@@ -10,10 +10,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, explained, goto, run, run_json, select_item  # noqa: E402
-from cck import cli, resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, ResolveTestBase, explained, goto, run, run_json, select_item
+
+from cck import cli, resolve, sources, tui
+from cck import model as M
 
 
 class ExplainSearchTest(ResolveTestBase):
@@ -166,7 +167,7 @@ class SlashExplainTest(Base):
         ex = resolve.explain("/no-such-thing", self.home)
         self.assertEqual(ex.kind, "unknown")
         self.assertIn("'/no-such-thing'", ex.summary)
-        code, text = run(["explain", "/no-such-thing", "--dir", self.home])
+        code, _text = run(["explain", "/no-such-thing", "--dir", self.home])
         self.assertEqual(code, 1)
 
     def test_plugin_skill_with_slash(self):

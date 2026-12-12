@@ -6,31 +6,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto, run, select_item, st  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+from helpers import Base, goto, run, select_item
 
-
-class SortStatesTest(unittest.TestCase):
-    def test_orders(self):
-        a = st(name="alpha", count=1, tokens=500)
-        b = st(name="Beta", count=30, tokens=M.NA)
-        c = st(name="gamma", count=M.UNKNOWN, tokens=2000)
-        names = lambda xs: [x.plugin.name for x in xs]   # noqa: E731
-        self.assertEqual(names(tui.sort_states([c, b, a], "name")), ["alpha", "Beta", "gamma"])
-        self.assertEqual(names(tui.sort_states([a, b, c], "used")), ["Beta", "alpha", "gamma"])
-        self.assertEqual(names(tui.sort_states([a, b, c], "tokens")),
-                         ["gamma", "alpha", "Beta"])
-
-    def test_header_marks_the_column(self):
-        self.assertIn("plugin▲", tui.plugin_header(80, sort="name"))
-        self.assertIn("used▼", tui.plugin_header(80, sort="used"))
-        self.assertIn("tok▼", tui.plugin_header(80, sort="tokens"))
-        self.assertIn("tok▼", tui.plugin_header(40, sort="tokens"))
-        for sort in tui.SORTS:
-            for w in (40, 53, 80):
-                self.assertEqual(tui.dwidth(tui.plugin_header(w, sort=sort)), w)
+from cck import model as M
+from cck import resolve, sources, tui
 
 
 class SortAppTest(Base):
@@ -52,11 +31,12 @@ class SortAppTest(Base):
         app.handle_key("tab")
         app.render(30, 120)
         self.assertEqual(app.sorts["inventory"], ("tokens", True))
-        app.handle_key("s")
-        self.assertEqual(app.sorts["inventory"], ("note", False))
-        self.assertIn("sorted by note, a to z", app.status)
+        # No top-level row has a note (the Plugins group is gone): no note
+        # column to sort by, so s comes back to the first column.
+        self.assertNotIn("note", app.sort_columns("inventory"))
         app.handle_key("s")
         self.assertEqual(app.sorts["inventory"], ("name", False))
+        self.assertIn("sorted by name, a to z", app.status)
         names = [r["node"] for r in app.right_rows(120) if r["kind"] == "node"]
         rest = [n for n in names if n.group != "attention"]
         self.assertEqual([tui.natural_key(tui.inv_label(n)) for n in rest],
@@ -75,24 +55,24 @@ class SortAppTest(Base):
     def test_s_in_disk_usage_is_remembered(self):
         app = tui.App(self.home)
         select_item(app, "tool", lambda it: it["tool"] == "disk")
-        self.assertEqual(app.disk_sort, "size")
+        self.assertEqual(app.sorts["disk"][0], "size")
         app.handle_key("s")
-        self.assertEqual(app.disk_sort, "kind")
-        self.assertEqual(tui.App(self.home).disk_sort, "kind")      # remembered
+        self.assertEqual(app.sorts["disk"][0], "kind")
+        self.assertEqual(tui.App(self.home).sorts["disk"][0], "kind")      # remembered
         for _ in range(3):
             app.handle_key("s")
-        self.assertEqual(app.disk_sort, "size")
+        self.assertEqual(app.sorts["disk"][0], "size")
         self.changed()
 
     def test_old_disk_sort_still_counts(self):
         sources.save_ui_prefs({"disk_sort": "name", "sort": "tokens"})
         self.assertEqual(tui.App(self.home).sorts["disk"], ("item", False))
         sources.save_ui_prefs({"sorts": {"disk": ["bogus", "asc"], "turns": ["name", "x"],
-                                         "unused": ["uses", "asc"]}})
+                                         "switches": ["here", "asc"]}})
         sorts = tui.App(self.home).sorts
         self.assertEqual(sorts["disk"], ("size", True))
         self.assertEqual(sorts["turns"], ("name", False))
-        self.assertEqual(sorts["unused"], ("uses", False))
+        self.assertEqual(sorts["switches"], ("here", False))
         self.changed()
 
     def test_selection_kept_after_resort(self):
@@ -100,7 +80,7 @@ class SortAppTest(Base):
         # another row.
         app = tui.App(self.home)
         select_item(app, "project", lambda it: it["project"].path == self.server)
-        goto(app, "Plugins", "superpowers", width=80)
+        goto(app, "Skills", "superpowers", width=80)
         app.handle_key("enter")
         rows = app.right_rows(80)
         app.right_sel = max(i for i, r in enumerate(rows) if r["sel"])
@@ -174,7 +154,7 @@ class TableSortTest(unittest.TestCase):
                    ref={"compact": {"pre": 60000, "post": 9000}}),
               node("3 10:03 Grep", "+1.2k", 10200, "Grep", group="conversation",
                    kind="turn", ref={"change": 1200})]
-        names = lambda o: [n.name[:2] for n in tui.sort_level(ts, "turns", o)]  # noqa
+        names = lambda o: [n.name[:2] for n in tui.sort_level(ts, "turns", o)]
         self.assertEqual(names(("name", False)), ["1 ", "2 ", "  ", "3 "])
         self.assertEqual(names(("name", True)), ["3 ", "  ", "2 ", "1 "])
         self.assertEqual(names(("state", True)), ["2 ", "3 ", "  ", "1 "])
@@ -210,7 +190,7 @@ class TableSortTest(unittest.TestCase):
                              why_not="used by a session"),
                disk.DiskItem(id="c", kind="other", label="Claude Code 2.1.10", path="/c")]
         sizes = {"a": 300, "b": M.UNKNOWN, "c": 2000}
-        ids = lambda o: [i.id for i in tui.sort_disk(its, sizes, o)]  # noqa
+        ids = lambda o: [i.id for i in tui.sort_disk(its, sizes, o)]
         self.assertEqual(ids(("size", True)), ["c", "a", "b"])
         self.assertEqual(ids(("size", False)), ["a", "c", "b"])
         self.assertEqual(ids(("kind", False)), ["c", "b", "a"])
@@ -229,27 +209,6 @@ class TableSortTest(unittest.TestCase):
         self.assertEqual([i.id for i in tui.sort_disk(its, sizes, ("kind", False))][1],
                          "d")      # other, plugin cache
 
-    def test_unused_every_column(self):
-        a = st(name="alpha", mark="G", src="user", version="1.10.0", count=0, tokens=500)
-        b = st(name="Beta", mark="P", src="project", version="1.9.0", count=0,
-               tokens=M.UNKNOWN)
-        c = st(name="gamma", mark="G", src="local", version=M.UNKNOWN, count=0,
-               tokens=2400)
-        names = lambda o: [x.plugin.name for x in tui.sort_plugins([a, b, c], o)]  # noqa
-        self.assertEqual(names(("tok", True)), ["gamma", "alpha", "Beta"])
-        self.assertEqual(names(("tok", False)), ["alpha", "gamma", "Beta"])
-        self.assertEqual(names(("plugin", False)), ["alpha", "Beta", "gamma"])
-        self.assertEqual(names(("plugin", True)), ["gamma", "Beta", "alpha"])
-        self.assertEqual(names(("ver", False)), ["Beta", "alpha", "gamma"])
-        self.assertEqual(names(("ver", True)), ["alpha", "Beta", "gamma"])
-        self.assertEqual(names(("state", False)), ["alpha", "gamma", "Beta"])
-        self.assertEqual(names(("state", True)), ["Beta", "alpha", "gamma"])
-        self.assertEqual(names(("source", False)), ["gamma", "Beta", "alpha"])
-        self.assertEqual(names(("source", True)), ["alpha", "Beta", "gamma"])
-        for col in ("uses", "latest"):
-            for desc in (False, True):
-                self.assertEqual(len(names((col, desc))), 3)
-
     def test_header_marks(self):
         lay = tui.inv_layout(80, self.nodes())
         for col, _ in tui.SORT_COLUMNS["inventory"]:
@@ -257,7 +216,7 @@ class TableSortTest(unittest.TestCase):
                 head = tui.inv_header(lay, 80, (col, desc))
                 self.assertEqual(tui.dwidth(head), 80)
                 mark = "\u25bc" if desc else "\u25b2"
-                if col != "note" or lay["note"]:
+                if col not in dict(tui.MID_COLS) and (col != "note" or lay["note"]):
                     self.assertEqual(head.count(mark), 1, (col, head))
         self.assertIn("turn\u25b2", tui.inv_header(lay, 80, ("name", False), "turns"))
         self.assertIn("\u25bctokens", tui.inv_header(lay, 80, ("tokens", True)))
@@ -266,12 +225,6 @@ class TableSortTest(unittest.TestCase):
                 head = tui.disk_header(w, col, True)
                 self.assertEqual(tui.dwidth(head), w)
                 self.assertIn("\u25bc", head)
-            for col, _ in tui.SORT_COLUMNS["unused"]:
-                head = tui.plugin_header(w, order=(col, False))
-                self.assertEqual(tui.dwidth(head), w)
-        self.assertIn("plugin\u25b2", tui.plugin_header(80, order=("plugin", False)))
-        self.assertIn("source\u25bc", tui.plugin_header(80, order=("source", True)))
-        self.assertIn("src\u25bc", tui.plugin_header(40, order=("source", True)))
 
 
 if __name__ == "__main__":

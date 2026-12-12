@@ -9,10 +9,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, goto_node, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, goto_node, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 
 def keyed(rows):
@@ -134,7 +135,7 @@ class CliTest(Base):
         self.assertEqual(sp["short"], "run-hook.cmd …")
         # arguments may hold secrets: only e in the TUI shows the full command
         self.assertNotIn("command", sp)
-        code, out = run(["hooks", "--dir", self.server, "--json"])
+        _code, out = run(["hooks", "--dir", self.server, "--json"])
         self.assertNotIn("claude-ntfy", out)
         self.assertNotIn("--k=v", out)
         stop = next(h for h in data["hooks"] if h["event"] == "Stop")
@@ -157,7 +158,7 @@ class CliTest(Base):
             f.write(json.dumps(F._hook_success("Stop", "Stop", "old-hook.sh", 5, self.home,
                                                F.SID_HOME, 9000)) + "\n")
         self.changed()
-        code, out = run(["hooks", "--session", F.SID_HOME[:8]])
+        _code, out = run(["hooks", "--session", F.SID_HOME[:8]])
         text = " ".join(out.split())
         self.assertIn("1 recorded run matches no hook above", text)
 

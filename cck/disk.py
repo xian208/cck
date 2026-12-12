@@ -1,27 +1,6 @@
 """Disk usage of Claude Code's data, and what of it could be deleted.
 
-This module lists and sizes; delete() (the TUI's x, after the user
-confirmed with y) is its only write, at the end of the file. Each row is a
-DiskItem of one kind:
-
-    version       an executable in ~/.local/share/claude/versions/
-    plugin-cache  ~/.claude/plugins/cache/<marketplace>/<plugin>/<version>/
-    project       ~/.claude/projects/<encoded>/ plus the file-history of
-                  its sessions (~/.claude/file-history/<session id>/)
-    other         the rest of ~/.claude (listed, never deletable)
-
-deletable is decided conservatively; why_not says why a row is kept:
-
-    version       "current version" (where ~/.local/bin/claude points, else
-                  the newest), "newest version", "used by session <name>",
-                  "sessions unknown", "a session's version is unknown"
-    plugin-cache  "installed version" (installed_plugins.json), "in use" (a
-                  live pid in its .in_use/), "installs unknown",
-                  "in use unknown"
-    project       "used by session <name>" (a session at or under its path),
-                  "projects under it" (claude purge would delete them too),
-                  "sessions unknown", "path unknown"
-    other         "listed only"
+delete() is the only write; a row is deletable only when nothing keeps it.
 """
 
 import os
@@ -36,7 +15,6 @@ from typing import Any
 from . import resolve, sources
 from .model import UNKNOWN
 
-KINDS = ("version", "plugin-cache", "project", "other")
 SORTS = ("size", "name")
 SIZE_WORKERS = 4   # directories sized at the same time (the TUI's background jobs)
 _size_slots = threading.BoundedSemaphore(SIZE_WORKERS)
@@ -62,7 +40,7 @@ def fmt_size(n):
     """'364 MB', '1.1 GB', 'unk', and '…' while not computed (None)."""
     if n is None:
         return "…"
-    if not isinstance(n, int) or isinstance(n, bool):
+    if not sources._is_int(n):
         return "unk"
     if n < 1024:
         return "%d B" % n
@@ -72,44 +50,80 @@ def fmt_size(n):
     return "%.1f GB" % (n / 1024 ** 3)
 
 
+# Why a row is kept (why_not), in a sentence, and shorter forms, longest first.
+WHY_TEXT = {
+    "current version": "Claude Code runs this version now (~/.local/bin/claude points to "
+                       "it); deleting it would break claude.",
+    "newest version": "It is the newest version installed; Claude Code moves to it at the "
+                      "next start or update.",
+    "used by session": "A running session uses it; deleting it could break that session.",
+    "sessions unknown": "The running sessions could not be read, so cck cannot tell "
+                        "whether one of them uses it.",
+    "a session's version is unknown": "A running session's version could not be read; "
+                                      "it may be this one.",
+    "installed version": "It is the plugin version installed now; Claude Code loads the "
+                         "plugin from this folder.",
+    "in use": "A running Claude Code process has marked it in use (its .in_use/ folder).",
+    "installs unknown": "installed_plugins.json could not be read, so cck cannot tell "
+                        "which version is installed.",
+    "in use unknown": "Its .in_use/ folder could not be read, so cck cannot tell whether a "
+                      "process uses it.",
+    "projects under it": "claude purge would also delete the data of every project under "
+                         "this path, so cck keeps it.",
+    "path unknown": "The project's folder could not be worked out, so cck cannot run "
+                    "claude purge for it.",
+    "listed only": "Shown for its size only: cck deletes only old Claude Code versions, "
+                   "old plugin cache versions and project data.",
+}
+WHY_SHORT = {"current version": ["current"], "newest version": ["newest"],
+             "installed version": ["installed"], "projects under it": ["has subdirs"],
+             "sessions unknown": ["not checked"], "installs unknown": ["not checked"],
+             "in use unknown": ["not checked"],
+             "a session's version is unknown": ["not checked"]}
+
+
+def why_explained(why):
+    """The sentence that says why a row with why_not why is kept."""
+    key = "used by session" if why.startswith("used by session") else why
+    return WHY_TEXT.get(key, "cck keeps it (%s)." % why)
+
+
+def why_forms(why):
+    """why, then shorter forms of it for a narrow note column."""
+    if why.startswith("used by session "):
+        return [why, "used by a session", "in use"]
+    return [why] + WHY_SHORT.get(why, [])
+
+
 def note_text(item):
     """The note column: why it is kept, and/or that its folder is gone."""
     return "; ".join(x for x in (item.why_not, item.note) if x)
 
 
+def _size(it, sizes):
+    """it's size in bytes (sizes: item id -> size, overriding it.size), or None."""
+    s = (sizes or {}).get(it.id, it.size)
+    return sources._int(s)
+
+
 def total(items, sizes=None):
-    """(known bytes, number of items whose size is UNKNOWN or not computed).
-    sizes: item id -> size, overriding item.size."""
-    known, unknown = 0, 0
-    for it in items:
-        s = (sizes or {}).get(it.id, it.size)
-        if isinstance(s, int) and not isinstance(s, bool):
-            known += s
-        else:
-            unknown += 1
-    return known, unknown
+    """(known bytes, number of items whose size is UNKNOWN or not computed)."""
+    known = [_size(it, sizes) for it in items]
+    return sum(s for s in known if s is not None), known.count(None)
 
 
 def sort_items(items, by="size", sizes=None):
-    """by "size": largest first, UNKNOWN (and not computed) last, then by
-    name; by "name": by label, case ignored. sizes as in total()."""
-    def size_of(it):
-        s = (sizes or {}).get(it.id, it.size)
-        return s if isinstance(s, int) and not isinstance(s, bool) else None
-
-    def name_key(it):
-        return (it.label.lower(), it.id)
+    """By "size" (largest first, unknown last) or by "name"."""
     if by == "name":
-        return sorted(items, key=name_key)
-    return sorted(items, key=lambda it: (size_of(it) is None, -(size_of(it) or 0),
-                                         name_key(it)))
+        return sorted(items, key=lambda it: (it.label.lower(), it.id))
+    return sorted(items, key=lambda it: (_size(it, sizes) is None, -(_size(it, sizes) or 0),
+                                         it.label.lower(), it.id))
 
 
 # ---------------------------------------------------------------- sizes
 
 def item_size(item, limit_s=sources.DIR_SIZE_LIMIT):
-    """The bytes of item.parts, UNKNOWN if any part cannot be read or the
-    whole takes longer than limit_s seconds."""
+    """The bytes of item.parts, UNKNOWN if unreadable or over limit_s seconds."""
     with _size_slots:
         deadline = time.monotonic() + limit_s
         n = 0
@@ -138,22 +152,15 @@ def _is_dir(path):
     return os.path.isdir(path) and not os.path.islink(path)
 
 
-def _tilde(path):
-    h = sources.home().rstrip("/")
-    if path == h:
-        return "~"
-    return "~" + path[len(h):] if path.startswith(h + "/") else path
-
-
-def _sessions(sessions):
-    if sessions is None:
-        sessions = resolve.session_list()
-    return sessions if isinstance(sessions, list) else UNKNOWN
+def _subdirs(path):
+    """The real directories (no symlinks) in path, by name; [] when unreadable."""
+    names = _listdir(path)
+    return [n for n in names if _is_dir(os.path.join(path, n))] if names is not UNKNOWN \
+        else []
 
 
 def _current_version():
-    """The version ~/.local/bin/claude points to, else the newest installed
-    one; UNKNOWN when the link exists but cannot be resolved."""
+    """The version ~/.local/bin/claude points to, else the newest one."""
     link = os.path.join(sources.home(), ".local", "bin", "claude")
     if os.path.lexists(link):
         try:
@@ -199,9 +206,10 @@ def version_items(sessions):
             why = "a session's version is unknown"
         else:
             why = ""
-        detail = ["Claude Code executable %s." % n, "File: %s" % _tilde(path)]
+        detail = ["Claude Code executable %s." % n, "File: %s" % sources.tilde(path)]
         if users:
-            detail.append("Running sessions on it: %s." % "; ".join(resolve.session_display(s) for s in users))
+            detail.append("Running sessions on it: %s."
+                          % "; ".join(resolve.session_display(s) for s in users))
         out.append(DiskItem(id="version:" + n, kind="version", label="Claude Code " + n,
                             path=path, deletable=not why, why_not=why, detail=detail,
                             parts=[path]))
@@ -226,42 +234,31 @@ def _installed_paths():
 
 
 def plugin_cache_items():
-    root = os.path.join(sources.claude_dir(), "plugins", "cache")
+    root = _cache_root()
     installed = _installed_paths()
     out = []
-    markets = _listdir(root)
-    for mkt in markets if isinstance(markets, list) else []:
-        if not _is_dir(os.path.join(root, mkt)):
-            continue   # symlinks are not followed
-        plugins = _listdir(os.path.join(root, mkt))
-        for plugin in plugins if isinstance(plugins, list) else []:
-            if not _is_dir(os.path.join(root, mkt, plugin)):
-                continue
-            vers = _listdir(os.path.join(root, mkt, plugin))
-            for ver in vers if isinstance(vers, list) else []:
-                path = os.path.join(root, mkt, plugin, ver)
-                if not _is_dir(path):
-                    continue
-                live = sources.live_pids_in(os.path.join(path, ".in_use"))
-                if installed is UNKNOWN:
-                    why = "installs unknown"
-                elif os.path.realpath(path) in installed:
-                    why = "installed version"
-                elif live is UNKNOWN:
-                    why = "in use unknown"
-                elif live:
-                    why = "in use"
-                else:
-                    why = ""
-                detail = ["Plugin %s@%s, version %s, in the plugin cache." % (plugin, mkt, ver),
-                          "Directory: %s" % _tilde(path)]
-                if isinstance(live, set) and live:
-                    detail.append("Used by running processes: %s." % ", ".join(
-                        str(p) for p in sorted(live)))
-                out.append(DiskItem(id="plugin-cache:%s/%s/%s" % (mkt, plugin, ver),
-                                    kind="plugin-cache", label="%s %s" % (plugin, ver),
-                                    path=path, deletable=not why, why_not=why,
-                                    detail=detail, parts=[path]))
+    for mkt, plugin, ver in ((m, p, v) for m in _subdirs(root)
+                             for p in _subdirs(os.path.join(root, m))
+                             for v in _subdirs(os.path.join(root, m, p))):
+        path = os.path.join(root, mkt, plugin, ver)
+        live = sources.live_pids_in(os.path.join(path, ".in_use"))
+        if installed is UNKNOWN:
+            why = "installs unknown"
+        elif os.path.realpath(path) in installed:
+            why = "installed version"
+        elif live is UNKNOWN:
+            why = "in use unknown"
+        else:
+            why = "in use" if live else ""
+        detail = ["Plugin %s@%s, version %s, in the plugin cache." % (plugin, mkt, ver),
+                  "Directory: %s" % sources.tilde(path)]
+        if isinstance(live, set) and live:
+            detail.append("Used by running processes: %s." % ", ".join(
+                str(p) for p in sorted(live)))
+        out.append(DiskItem(id="plugin-cache:%s/%s/%s" % (mkt, plugin, ver),
+                            kind="plugin-cache", label="%s %s" % (plugin, ver),
+                            path=path, deletable=not why, why_not=why,
+                            detail=detail, parts=[path]))
     return out
 
 
@@ -276,17 +273,11 @@ _SID = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
 
 
 def _session_ids(project_dir):
-    """Session ids of a projects/<encoded> dir: its <id>.jsonl files and
-    <id>/ dirs."""
+    """Session ids of a projects/<encoded> dir."""
     names = _listdir(project_dir)
-    if not isinstance(names, list):
-        return set()
-    out = set()
-    for n in names:
-        sid = n[:-len(".jsonl")] if n.endswith(".jsonl") else n
-        if _SID.match(sid) and (n.endswith(".jsonl") or _is_dir(os.path.join(project_dir, n))):
-            out.add(sid)
-    return out
+    return {n.removesuffix(".jsonl") for n in (names if names is not UNKNOWN else [])
+            if _SID.match(n.removesuffix(".jsonl")) and (
+                n.endswith(".jsonl") or _is_dir(os.path.join(project_dir, n)))}
 
 
 def _at_or_under(p, base):
@@ -298,39 +289,31 @@ def _at_or_under(p, base):
 
 
 def project_items(sessions):
-    """One item per ~/.claude/projects/<encoded> dir, and the set of
-    file-history dirs they claim. claude purge <path> also deletes every
-    project under <path> (checked with --dry-run), so a project is kept
-    while a session runs at or under its path, or while another project
-    (a projects/ dir or a ~/.claude.json entry) is under it."""
-    pdir = os.path.join(sources.claude_dir(), "projects")
+    """One item per project dir, and the file-history dirs they claim.
+
+    claude purge <path> also deletes every project under <path>, so a project
+    is kept while a session runs there or another project is under it."""
+    pdir = _projects_root()
     fh = os.path.join(sources.claude_dir(), "file-history")
-    h = sources.home()
     known_paths = _known_paths()
     known = {}
-    for p in known_paths + [h]:
+    for p in known_paths + [sources.home()]:
         enc = sources.encode_path(p)
         if enc not in known or os.path.isdir(p) and not os.path.isdir(known[enc]):
             known[enc] = p
     found = []   # (enc, full, path)
-    names = _listdir(pdir)
-    for enc in names if isinstance(names, list) else []:
+    for enc in _subdirs(pdir):
         full = os.path.join(pdir, enc)
-        if not _is_dir(full):
-            continue
         path = known.get(enc)
         if path is None or not os.path.isdir(path):
             path = sources.recorded_cwd(full) or path
         found.append((enc, full, path))
     out, claimed = [], set()
     for enc, full, path in found:
-        parts = [full]
         sids = _session_ids(full)
-        for sid in sorted(sids):
-            d = os.path.join(fh, sid)
-            if _is_dir(d):
-                parts.append(d)
-                claimed.add(d)
+        history = [d for d in (os.path.join(fh, sid) for sid in sorted(sids)) if _is_dir(d)]
+        parts = [full] + history
+        claimed.update(history)
         gone = path is not None and not os.path.isdir(path)
         below = []
         if path is None:
@@ -340,28 +323,24 @@ def project_items(sessions):
         else:
             live = [s for s in sessions if isinstance(s.cwd, str) and s.cwd
                     and (sources.encode_path(s.cwd) == enc or _at_or_under(s.cwd, path))]
-            below = sorted({_tilde(q) if q else e for e, _, q in found if e != enc and (
+            below = sorted({sources.tilde(q) if q else e for e, _, q in found if e != enc and (
                 _at_or_under(q, path) if q else e.startswith(enc + "-"))}
-                | {_tilde(q) for q in known_paths if q != path and _at_or_under(q, path)})
-            if live:
-                why = "used by session %s" % resolve.session_display(live[0])
-            elif below:
-                why = "projects under it"
-            else:
-                why = ""
+                | {sources.tilde(q) for q in known_paths if q != path and _at_or_under(q, path)})
+            why = "used by session %s" % resolve.session_display(live[0]) if live else \
+                "projects under it" if below else ""
         memory = _listdir(os.path.join(full, "memory"))
         detail = ["Claude Code data of %s: transcripts (%d sessions), file history."
-                  % (_tilde(path) if path else "an unknown folder", len(sids)),
-                  "Directory: %s" % _tilde(full)]
+                  % (sources.tilde(path) if path else "an unknown folder", len(sids)),
+                  "Directory: %s" % sources.tilde(full)]
         if isinstance(memory, list) and memory:
             detail.append("Includes memory/ (%d files)." % len(memory))
         if gone:
-            detail.append("The folder %s no longer exists." % _tilde(path))
+            detail.append("The folder %s no longer exists." % sources.tilde(path))
         if below:
             detail.append("Kept because claude purge would also delete the data of the "
                           "projects under it: %s." % ", ".join(below))
         out.append(DiskItem(id="project:" + enc, kind="project",
-                            label=_tilde(path) if path else enc,
+                            label=sources.tilde(path) if path else enc,
                             path=path if path else full, deletable=not why, why_not=why,
                             detail=detail, note="folder gone" if gone else "",
                             parts=parts))
@@ -369,15 +348,13 @@ def project_items(sessions):
 
 
 def other_items(claimed):
-    """The rest of ~/.claude, one row per top-level directory (file-history:
-    only the part no project claims), plus plugins/ outside the cache and
-    the top-level files. Never deletable."""
+    """The rest of ~/.claude, one row per top-level entry. Never deletable."""
     cd = sources.claude_dir()
     out = []
 
     def add(name, label, parts, text):
         out.append(DiskItem(id="other:" + name, kind="other", label=label, path=os.path.join(
-            cd, name), why_not="listed only", detail=[text, "Directory: %s" % _tilde(cd)],
+            cd, name), why_not="listed only", detail=[text, "Directory: %s" % sources.tilde(cd)],
             parts=parts))
     names = _listdir(cd)
     if names is UNKNOWN:
@@ -389,23 +366,18 @@ def other_items(claimed):
         full = os.path.join(cd, n)
         if n == "projects":
             continue
-        if n == "file-history" and _is_dir(full):
+        if n in ("file-history", "plugins") and _is_dir(full):
             rest = _listdir(full)
-            if rest is UNKNOWN:
-                parts = [full]   # sized as a whole: UNKNOWN
-            else:
-                parts = [os.path.join(full, x) for x in rest
-                         if os.path.join(full, x) not in claimed]
-            if parts:
-                add(n, "file-history (no project)", parts,
-                    "File history of sessions whose transcripts are gone.")
-        elif n == "plugins" and _is_dir(full):
-            rest = _listdir(full)
+            skip = claimed if n == "file-history" else {os.path.join(full, "cache")}
+            # unreadable: sized as a whole (UNKNOWN)
             parts = [full] if rest is UNKNOWN else [
-                os.path.join(full, x) for x in rest if x != "cache"]
-            if parts:
+                os.path.join(full, x) for x in rest if os.path.join(full, x) not in skip]
+            if parts and n == "plugins":
                 add(n, "plugins (not cache)", parts,
                     "Marketplaces, account-synced plugins and plugin records.")
+            elif parts:
+                add(n, "file-history (no project)", parts,
+                    "File history of sessions whose transcripts are gone.")
         elif _is_dir(full):
             add(n, n, [full], "~/.claude/%s." % n)
         elif os.path.isfile(full) and not os.path.islink(full):
@@ -417,11 +389,9 @@ def other_items(claimed):
 
 
 def items(sizes=True, sessions=None):
-    """Every DiskItem: versions, plugin cache dirs, projects, other.
-    sizes False leaves size None (the TUI sizes each item in the
-    background with item_size). sessions: resolve.session_list() (fetched
-    when None)."""
-    sessions = _sessions(sessions)
+    """Every DiskItem; sizes False leaves size None."""
+    sessions = resolve.session_list() if sessions is None else sessions
+    sessions = sessions if isinstance(sessions, list) else UNKNOWN
     projects, claimed = project_items(sessions)
     out = version_items(sessions) + plugin_cache_items() + projects + other_items(claimed)
     if sizes:
@@ -432,13 +402,8 @@ def items(sizes=True, sessions=None):
 
 
 # ---------------------------------------------------------------- deleting
-#
-# The only writes in this module, run from the TUI's x after the user
-# confirmed with y. delete() takes an item id, never a path: it lists the
-# items again, so a row that became kept since the confirmation screen
-# opened (a session started, a pid appeared in .in_use/) is not deleted.
-# The path must then pass unsafe_reason(): no symlink, and its realpath
-# exactly at the right depth under the right root.
+# delete() takes an item id and lists the items again, so a row that became
+# kept since the confirmation screen opened is not deleted.
 
 def _cache_root():
     return os.path.join(sources.claude_dir(), "plugins", "cache")
@@ -449,8 +414,7 @@ def _projects_root():
 
 
 def _under(path, root, depth):
-    """True if path (absolute, normalized, no symlink anywhere below root)
-    is exactly depth levels under root, after realpath."""
+    """True if path is exactly depth real (not symlink) levels under root."""
     if not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path:
         return False
     try:
@@ -474,11 +438,9 @@ def _under(path, root, depth):
 
 
 def unsafe_reason(item):
-    """None if item.path may be deleted for its kind, else why not: a
-    version is a regular file directly in versions/, a plugin cache dir is
-    a real directory at cache/<marketplace>/<plugin>/<version>, a project
-    has a real projects/<encoded> directory. Symlinks are never followed
-    nor deleted."""
+    """None if item.path may be deleted for its kind, else why not.
+
+    Symlinks are never followed nor deleted."""
     path = item.path
     if item.kind == "version":
         if os.path.islink(path) or not os.path.isfile(path):
@@ -506,9 +468,7 @@ def unsafe_reason(item):
 
 
 def memory_files(path):
-    """Files in ~/.claude/projects/<encoded path>/memory/ (claude purge
-    deletes them too): a count, 0 when there is no memory/, UNKNOWN when
-    it cannot be read. Symlinks count as files and are not followed."""
+    """The number of files in a project's memory/ (claude purge deletes them)."""
     mem = os.path.join(_projects_root(), sources.encode_path(path), "memory")
     if not os.path.lexists(mem):
         return 0
@@ -521,13 +481,11 @@ def memory_files(path):
 
 
 def plan_delete(item, size=None):
-    """The lines of the confirmation screen: what x would delete. size
-    overrides item.size (the TUI sizes in the background)."""
+    """The lines of the confirmation screen: what x would delete."""
     size = item.size if size is None else size
-    if item.kind == "version":
-        return ["delete file %s (%s)" % (_tilde(item.path), fmt_size(size))]
-    if item.kind == "plugin-cache":
-        return ["delete directory %s (%s)" % (_tilde(item.path), fmt_size(size))]
+    if item.kind in ("version", "plugin-cache"):
+        return ["delete %s %s (%s)" % ("file" if item.kind == "version" else "directory",
+                                       sources.tilde(item.path), fmt_size(size))]
     if item.kind == "project":
         mem = memory_files(item.path)
         if mem == 0:
@@ -542,9 +500,7 @@ def plan_delete(item, size=None):
 
 
 def delete(item_id):
-    """Delete the item with this id, checking again first. Returns
-    (ok, message); nothing is deleted when ok is False, except when a
-    directory could only be deleted in part (the message says so)."""
+    """Delete the item with this id after checking again: (ok, message)."""
     fresh = next((it for it in items(sizes=False) if it.id == item_id), None)
     if fresh is None:
         return False, "not there now, nothing deleted"
@@ -560,17 +516,15 @@ def delete(item_id):
         try:
             os.remove(fresh.path)
         except OSError as e:
-            return False, "could not delete %s: %s" % (_tilde(fresh.path), e.strerror or e)
-        return True, "deleted %s" % _tilde(fresh.path)
+            return False, "could not delete %s: %s" % (sources.tilde(fresh.path), e.strerror or e)
+        return True, "deleted %s" % sources.tilde(fresh.path)
     if fresh.kind == "plugin-cache":
         errors = []
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(fresh.path, onexc=lambda f, p, e: errors.append(p))
-        else:
-            shutil.rmtree(fresh.path, onerror=lambda f, p, e: errors.append(p))
+        hook = "onexc" if sys.version_info >= (3, 12) else "onerror"   # onerror is deprecated
+        shutil.rmtree(fresh.path, **{hook: lambda f, p, e: errors.append(p)})
         if errors or os.path.lexists(fresh.path):
             return False, "deleted %s only in part (%d paths could not be removed)" % (
-                _tilde(fresh.path), len(errors))
-        return True, "deleted %s" % _tilde(fresh.path)
+                sources.tilde(fresh.path), len(errors))
+        return True, "deleted %s" % sources.tilde(fresh.path)
     ok, msg = sources.purge_project(fresh.path)
     return ok, msg if ok else "claude purge failed: %s" % msg

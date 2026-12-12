@@ -10,11 +10,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto, select_item  # noqa: E402
-from cck import resolve, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, goto, select_item
 
+from cck import model as M
+from cck import resolve, tui
 
 W, H = 120, 30
 
@@ -233,7 +233,7 @@ class ReloadTest(BackgroundBase):
         app.handle_key("enter")
         rows = app.right_rows(80)
         app.right_sel = max(i for i, r in enumerate(rows) if r["sel"])
-        want = app._row_id(rows[app.right_sel])
+        want = rows[app.right_sel].get("key")
         gate = Gate(resolve.session_list)
         p = mock.patch.object(resolve, "session_list", gate)
         p.start()
@@ -249,7 +249,7 @@ class ReloadTest(BackgroundBase):
         self.assertEqual(app.current()["session"].session_id, F.SID_BG)
         app.right_rows(80)
         self.assertEqual(app.inv_path(), ["skills"])      # the level is kept too
-        self.assertEqual(app._row_id(app.selected_row()), want)
+        self.assertEqual(app.selected_row().get("key"), want)
 
 
 class PendingTokensTest(BackgroundBase):
@@ -269,9 +269,10 @@ class PendingTokensTest(BackgroundBase):
         self.assertEqual(loader.busy(), ["tokens"])
         ov = loader.overview(self.home)
         wait_idle(loader, app, but=("tokens",))
-        goto(app, "Plugins", width=W)
+        goto(app, "Skills", width=W)            # the plugins' rows are there
         app.handle_key("enter")
-        rows = [r for r in app.right_rows(W) if r["kind"] == "node"]
+        rows = [r for r in app.right_rows(W) if r["kind"] == "node"
+                and isinstance(r["node"].target, tui.PluginState)]
         pending = [r for r in rows if r["node"].target.tokens is tui.PENDING]
         self.assertTrue(pending)
         for r in pending:                       # no number yet, never 0

@@ -10,10 +10,17 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, run, run_json, select_item, explained  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, ResolveTestBase, explained, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
+
+
+def _badge(d):
+    """(on, off) counts of resolve.project_badge_plugins, or its "settings unk"."""
+    b = resolve.project_badge_plugins(d)
+    return b if isinstance(b, str) else tuple(len(x) for x in b)
 
 
 class MarksTest(ResolveTestBase):
@@ -139,16 +146,6 @@ class ReadOnlyLayersTest(Base):
         # The runner has no settings: YSK is off by default there.
         self.assertEqual(states(self.runner)[F.YSK].mark, "-")
 
-    def test_summary_counts_them(self):
-        ov = resolve.overview(self.server)
-        self.assertIn("2 project on", ov.summary)          # pyright [P], YSK [=]
-        self.assertIn("3 off here", ov.summary)            # frontend, learning-kit, easel
-        self.assertIn("1 read-only", ov.summary)           # only authoring is left
-        rows = {r["state"].plugin.id: r["text"] for r in
-                tui.overview_rows(ov, set(), 80) if r["kind"] == "plugin"}
-        self.assertIn("off      learning-kit", rows[F.LEARNING_KIT])
-        self.assertTrue(rows[F.LEARNING_KIT].rstrip().endswith("project"))
-
     def test_explain_credits_the_layer(self):
         ex = resolve.explain("learning-kit:learn-topic", self.server)
         self.assertIn("off, decided by project settings", ex.summary)
@@ -160,7 +157,7 @@ class ReadOnlyLayersTest(Base):
         self.assertEqual([r.layer for r in ex.layers if r.decides], ["local"])
 
     def test_badge_counts_them_and_agrees_with_summary(self):
-        self.assertEqual(resolve.project_badge(self.server), "+1P -3x")
+        self.assertEqual(_badge(self.server), (1, 3))
         self.assertIn("3 off here", resolve.overview(self.server).summary)
 
     def test_session_diff_uses_the_layer(self):
@@ -179,15 +176,6 @@ class ReadOnlyLayersTest(Base):
 
 # not-installed plugins have their own mark and the right on/off word
 class NotInstalledTest(Base):
-    def test_mark_and_text(self):
-        st = states(self.server)[F.GHOST]
-        self.assertEqual((st.mark, st.src, st.effective, st.configured),
-                         ("!", "user", False, True))
-        self.assertEqual(resolve.explain(F.GHOST, self.server).summary,
-                         "ghost-plugin: on by user settings, but not installed.")
-        rows = [r["text"] for r in tui.overview_rows(resolve.overview(self.server), set(), 80)
-                if r["kind"] == "plugin"]
-        self.assertTrue(any(t[3:].startswith("missing  ghost-plugin") for t in rows), rows)
 
     def test_off_here_but_not_installed(self):
         self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
@@ -200,7 +188,7 @@ class NotInstalledTest(Base):
         self.write_settings(os.path.join(self.server, ".claude", "settings.json"),
                             enabledPlugins={F.PYRIGHT: True, MISSING: True})
         self.changed()
-        self.assertEqual(resolve.project_badge(self.server), "+1P -1x")
+        self.assertEqual(_badge(self.server), (1, 1))
         ov = resolve.overview(self.server)
         self.assertIn("2 not installed", ov.summary)
         self.assertIn("1 project on", ov.summary)
@@ -253,10 +241,10 @@ class SummaryTest(Base):
 # project rows show where they differ from user settings
 class ProjectBadgeTest(Base):
     def test_badges(self):
-        self.assertEqual(resolve.project_badge(self.server), "+1P -1x")
+        self.assertEqual(_badge(self.server), (1, 1))
         # ~: local settings turn context7 off against user settings.
-        self.assertEqual(resolve.project_badge(self.home), "-1x")
-        self.assertEqual(resolve.project_badge(self.runner), "")
+        self.assertEqual(_badge(self.home), (0, 1))
+        self.assertEqual(_badge(self.runner), (0, 0))
         app = tui.App(self.home)
         i = [k for k, it in enumerate(app.items) if it["kind"] == "project"
              and it["project"].path == self.server][0]
@@ -272,7 +260,7 @@ class ProjectBadgeTest(Base):
 # ~ gets a badge from local settings
 class HomeBadgeTest(Base):
     def test_badge(self):
-        self.assertEqual(resolve.project_badge(self.home), "-1x")
+        self.assertEqual(_badge(self.home), (0, 1))
         app = tui.App(self.home)
         select_item(app, "project", lambda it: it["project"].path == self.home)
         i = app.left_sel
@@ -287,12 +275,12 @@ class HomeBadgeTest(Base):
         self.write_settings(self.fx.path(".claude", "settings.local.json"),
                             enabledPlugins={F.PYRIGHT: True})
         self.changed()
-        self.assertEqual(resolve.project_badge(self.home), "+1P")
+        self.assertEqual(_badge(self.home), (1, 0))
 
     def test_no_local(self):
         os.remove(self.fx.path(".claude", "settings.local.json"))
         self.changed()
-        self.assertEqual(resolve.project_badge(self.home), "")
+        self.assertEqual(_badge(self.home), (0, 0))
 
 
 class LatestTest(Base):
@@ -453,15 +441,6 @@ class SkillUsageTest(Base):
         self.assertIs(by["superpowers:writing-plans"].usage.count, M.NONE_RECORDED)
         synced = resolve.extra_skill_groups()[resolve.GROUP_SOURCES.index(M.LAYER_ACCOUNT)]
         self.assertEqual({s.name: s.usage.count for s in synced}["anthropic-skills:docs"], 1)
-
-    def test_usage_in_search_and_explain(self):
-        _, text = run(["search", "brainstorming", "--dir", self.server])
-        self.assertIn("superpowers:brainstorming (ignored off) [1x]", text)
-        self.assertIn("used 1x", resolve.explain("superpowers:brainstorming",
-                                                  self.server).summary)
-        row = tui.skill_row_text(M.Skill(name="a:b", short="b", usage=M.Usage(count=3)),
-                                 60, M.LAYER_USER)
-        self.assertIn("3x", row)
 
 
 def _ip(fx, *parts):

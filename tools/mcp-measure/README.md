@@ -19,6 +19,3 @@ Both scripts run in `./wd` (create it). Each run leaves an empty
 `~/.claude/projects/<encoded wd>/memory`; remove it afterwards.
 Connector lists vary between runs: run each setting 3 times before comparing
 (`compare3.sh`).
-
-Results measured 2026-12-09 (Claude Code 2.1.339) are in
-docs/superpowers/plans/2026-12-09-cck-round3.md, Task 5.

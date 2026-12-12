@@ -11,12 +11,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, select_item  # noqa: E402
-from cck import inventory as I  # noqa: E402
-from cck import model as M  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from test_resolve_skills import BUILTIN_DETAILS  # noqa: E402
+import fixtures as F
+from helpers import Base, select_item
+from test_resolve_skills import BUILTIN_DETAILS
+
+from cck import inventory as I
+from cck import model as M
+from cck import resolve, sources, tui
 
 SKILL = "workflow-authoring"
 DESC = "Reference for writing a Workflow tool script (script API and gotchas)."
@@ -73,7 +74,7 @@ class AttentionRuleTest(Base):
         return found[0]
 
     def test_changed_memory_not_in_attention(self):
-        d, inv = self.real_case()
+        _d, inv = self.real_case()
         md = self.node(inv, lambda n: n.group == "claude-md" and n.kind == "file"
                        and n.name.endswith("MEMORY.md"))
         self.assertEqual(md.state, "changed since the session started")
@@ -104,10 +105,10 @@ class AttentionRuleTest(Base):
         self.assertEqual(n.attention, "")
         self.assertIn("found in another version's program file", resolve.bundled_text(b))
         # its panel says where it was found, no "!"
-        lines = tui.sskill_panel(n.ref, 120)
-        self.assertIn("built in (Claude Code)", lines[0][0])
-        self.assertIn("found in Claude Code 2.1.330's program file, not in %s's"
-                      % F.CC_VERSION, lines[2][0])
+        lines = tui.node_panel(n, None, 120, inv)
+        self.assertIn("built in (Claude Code)", lines[1][0])
+        self.assertIn("2.1.330", lines[2][0])
+        self.assertIn(F.CC_VERSION, lines[2][0])
         self.assertFalse(any(text.startswith("! ") for text, _ in lines))
 
     def test_truly_unknown_is_source_not_found(self):
@@ -127,7 +128,7 @@ class AttentionRuleTest(Base):
         self.assertFalse(tui.session_attention(d.session))
 
     def test_headline_only_actionable(self):
-        d, inv = self.real_case(cached=False)
+        _d, inv = self.real_case(cached=False)
         att = [x for x in inv.nodes if x.group == "attention"]
         for k in (att[0].children if att else []):
             self.assertTrue(k.attention)
@@ -166,11 +167,12 @@ class AttentionTextTest(unittest.TestCase):
             n = I._version_node(s)
         finally:
             resolve.version_behind = orig
-        self.assertEqual(n.name, "Claude Code 2.1.317")
+        self.assertEqual(n.name, "Claude Code 2.1.317 → 2.1.339")
         g = I._attention([], [n])
         self.assertEqual(I.attention_text(g.children),
-                         "restart needed: old Claude Code 2.1.317")
-        self.assertEqual(I.attention_text(g.children, short=2), "restart: old version")
+                         "restart needed: Claude Code 2.1.317 → 2.1.339")
+        self.assertEqual(I.attention_text(g.children, short=2),
+                         "restart: Claude → 2.1.339")
 
 
 if __name__ == "__main__":

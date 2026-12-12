@@ -11,10 +11,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 EMAIL = "someone.private@example.invalid"
 DEF_SECRET = "SECRET-tool-definition-31aa"
@@ -31,8 +32,11 @@ def _att(att, cwd, n, sid=F.SID_BG):
 
 
 def _tool_def(name, server=None):
-    d = {"name": name, "description": DEF_SECRET + " " + "x" * 290,
-         "schema": {"type": "object", "properties": {"q": {"type": "string"}}}}
+    desc = DEF_SECRET + " " + "x" * 290
+    # As 2.1.339 records it: the description also outside the schema that is sent.
+    d = {"name": name, "description": desc,
+         "schema": {"name": name, "description": desc, "input_schema": {
+             "type": "object", "properties": {"q": {"type": "string"}}}}}
     if server:
         d["server"] = server
     return d
@@ -86,8 +90,7 @@ class TokenBase(Base):
         ]
         with open(self.t, "a", encoding="utf-8") as f:
             f.write("\n")   # the fixture's last line is cut off
-            for r in recs:
-                f.write(json.dumps(r) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in recs)
         if changed:
             with open(self.md, "a", encoding="utf-8") as f:
                 f.write("one more rule\n")
@@ -327,15 +330,15 @@ class TuiTest(TokenBase):
 
     def test_tool_gone_and_first_four_lines(self):
         app = self.app(("project", self.server))
-        self.assertEqual([t for t, _ in app.tools()], ["unused", "disk"])
+        self.assertEqual([t for t, _ in app.tools()], ["switches", "disk"])
         lines = app.render(self.H, 120)
         rw = app._layout(self.H, 120)[1]
         right = [line[34:34 + rw] for line in lines[1:5]]
-        self.assertRegex(right[0], r"^ Project · hpc-arena-server · ~/service/hpc-arena-server"
+        self.assertRegex(right[0], r"^ Project · hub-store-server · ~/service/hub-store-server"
                                    r" +/ search$")
         self.assertRegex(right[1], r"^ [\d.]+k of [\d.]+k at start  [█▏▎▍▌▋▊▉]*░+ +\d+%")
         self.assertTrue(right[2].strip(), right)
-        self.assertRegex(right[3], r"^   name +state +\u25bctokens")
+        self.assertRegex(right[3], r"^    name +state +\u25bctokens")
 
     def test_each_place_keeps_its_level(self):
         app = self.app(("project", self.server))
@@ -442,7 +445,8 @@ class TuiTest(TokenBase):
 
     def test_not_trusted(self):
         real = resolve.context_start
-        resolve.context_start = lambda d, refresh=False, allow_untrusted=False: M.NOT_TRUSTED
+        resolve.context_start = lambda d, refresh=False, allow_untrusted=False, model=None: \
+            M.NOT_TRUSTED
         self.addCleanup(setattr, resolve, "context_start", real)
         app = self.app(("project", self.server))
         screen = self.screen(app, 120)
@@ -488,3 +492,25 @@ class ContextGroupTest(TokenBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetractedToolsTest(unittest.TestCase):
+    """A server turned off mid-session: its loaded tools come back in
+    retractedTools, its deferred ones in removedNames (2.1.339)."""
+
+    def test_taken_away_after_the_snapshot(self):
+        import tempfile
+        a, b = "mcp__claude-artifacts__guide", "mcp__claude-code-remote__get_event"
+        recs = [{"type": "attachment", "attachment": {"type": "prompt_snapshot", "tools": [
+                    _tool_def(a, "claude-artifacts"), _tool_def(b, "claude-code-remote")]}},
+                {"type": "attachment", "attachment": {
+                    "type": "deferred_tools_delta", "addedNames": [],
+                    "removedNames": ["mcp__claude-artifacts__copy_file"],
+                    "retractedTools": [{"name": a, "cause": "disabled"}]}}]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.writelines(json.dumps(r) + "\n" for r in recs)
+        self.addCleanup(os.remove, f.name)
+        got = sources.session_mcp_tools(f.name)
+        self.assertEqual(set(got["start"]), {b})
+        # the sent schema only: its description is not counted twice
+        self.assertLess(got["start"][b], 2 * len(_tool_def(b)["description"]))

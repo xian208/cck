@@ -1,0 +1,268 @@
+"""R restarts cck; the keys line says R once cck's own files changed."""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from helpers import Base, select_item
+
+from cck import remote, resolve, tui
+
+W = 120
+
+
+class RestartTest(Base):
+    def test_R_quits_for_a_restart(self):
+        app = tui.App(self.server)
+        self.assertIn("R restart", app.keys_text(W))
+        self.assertNotIn("cck updated", app.keys_text(W))
+        app.handle_key("R")
+        self.assertTrue(app.done)
+        self.assertTrue(app.restart)
+
+    def test_changed_code_is_said(self):
+        app = tui.App(self.server)
+        app.poll(now=0)
+        self.assertFalse(app.code_changed)
+        newer = dict(app._code, **{"tui.py": -1})
+        with mock.patch.object(tui, "code_stamp", return_value=newer):
+            app.poll(now=1e6)
+        self.assertTrue(app.code_changed)
+        self.assertIn("R restarts it", app.status)
+        self.assertTrue(app.keys_text(W).lstrip("│ ").startswith("R restart: cck updated"))
+
+    def test_restart_argv(self):
+        argv = tui.restart_argv("/x/y")
+        self.assertEqual(argv[0], sys.executable)
+        self.assertTrue(argv[1].endswith(os.path.join("cck", "__main__.py")))
+        # it runs from a folder that has another cck in it
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "cck"))
+            with open(os.path.join(d, "cck", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("raise SystemExit('the wrong cck')")
+            r = subprocess.run(argv[:2] + ["--help"], cwd=d, check=False,
+                               capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usage: cck", r.stdout)
+        self.assertEqual(argv[2:], ["--dir", "/x/y"])
+        self.assertEqual(tui.restart_argv(None)[2:], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+PLAN = {"pid": 900, "argv": ["claude", "remote-control", "--name", "a b"], "cwd": "/w/a",
+        "pane": "%3", "shell": 800}
+
+
+class SessionRestartTest(Base):
+    def app_on_session(self, state="idle"):
+        app = tui.App(self.server)
+        app.poll(now=0)
+        select_item(app, "session", lambda it: True)
+        s = app.current()["session"]
+        s.state, s.pid = state, 901
+        return app
+
+    def test_keys_line_and_cannot(self):
+        app = self.app_on_session()
+        self.assertIn("R restart session", app.keys_text(W))
+        with mock.patch.object(remote, "restart_plan", return_value="not remote-control"):
+            app.handle_key("R")
+        self.assertFalse(app.done)
+        self.assertIn("cannot restart", app.status)
+
+    def test_busy_waits(self):
+        app = self.app_on_session("busy")
+        with mock.patch.object(remote, "restart_plan", return_value=PLAN), \
+                mock.patch.object(remote, "bridge_of", return_value={"pid": 900}):
+            app.handle_key("R")
+        self.assertIsNone(app.overlay)
+        self.assertIn("once it is idle", app.status)
+
+    def test_y_restarts(self):
+        app = self.app_on_session()
+        with mock.patch.object(remote, "restart_plan", return_value=PLAN), \
+                mock.patch.object(remote, "bridge_of",
+                                  side_effect=lambda pid: {"pid": 900} if pid == 901 else None):
+            app.handle_key("R")
+        self.assertIn("tmux pane %3", " ".join(app.overlay[1]))
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            app.handle_key("y")
+        self.assertEqual(run.call_args[0][0]["pid"], 900)
+        self.assertIn("restarted", app.status)
+        self.assertFalse(app.done)
+
+
+class UpdateShownTest(Base):
+    """Where a restart updates Claude Code, the version it moves to is shown."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(
+            resolve, "version_behind", lambda v: "2.1.346" if v == "2.1.345" else None))
+
+    def test_confirmation(self):
+        for version, shown in (("2.1.345", True), ("2.1.346", False)):
+            app = SessionRestartTest.app_on_session(self)
+            app.current()["session"].version = version
+            with mock.patch.object(remote, "restart_plan", return_value=PLAN), \
+                    mock.patch.object(remote, "bridge_of", return_value=None):
+                app.handle_key("R")
+            self.assertEqual("Claude Code 2.1.345 → 2.1.346" in app.overlay[1], shown)
+
+    def test_title(self):
+        def title(version, width):
+            return tui.inv_title("session", "n", "~/some/long/folder", width, "/ search", version)
+        self.assertIn("~/some/long/folder · Claude Code 2.1.345 → 2.1.346", title("2.1.345", 90))
+        narrow = title("2.1.345", 60)      # the folder goes first
+        self.assertIn("n · Claude Code 2.1.345 → 2.1.346", narrow)
+        self.assertNotIn("folder", narrow)
+        self.assertIn("folder · Claude Code 2.1.346 ", title("2.1.346", 90))
+        self.assertNotIn("→", title("2.1.346", 90))
+
+
+class RemoteRestartTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.proc = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(remote, "PROC_DIR", self.proc))
+        os.makedirs(os.path.join(self.proc, "800"))
+        self.sent = []
+        self.enterContext(mock.patch.object(
+            remote, "_tmux", side_effect=lambda *a: self.sent.append(a) or ""))
+
+    def test_restart_runs_the_command_again(self):
+        os.symlink("/elsewhere", os.path.join(self.proc, "800", "cwd"))
+        self.assertIsNone(remote.restart(PLAN, wait=1))
+        self.assertEqual(self.sent[0], ("send-keys", "-t", "%3", "C-c"))
+        self.assertEqual(self.sent[1][-1],
+                         "cd /w/a && claude remote-control --name 'a b'")
+        self.assertEqual(self.sent[2][-1], "Enter")
+
+    def test_no_start_while_it_still_runs(self):
+        os.makedirs(os.path.join(self.proc, "900"))
+        self.assertIn("did not stop", remote.restart(PLAN, wait=0.3))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_plan_needs_tmux(self):
+        with mock.patch.object(remote, "bridge_of", return_value={"pid": 900}):
+            self.assertIn("tmux", remote.restart_plan(1, None))
+        with mock.patch.object(remote, "bridge_of", return_value=None):
+            self.assertIn("tmux", remote.restart_plan(1, None, SID))
+            self.assertIn("conversation id", remote.restart_plan(1, "0:@0.%0", None))
+
+    def write_proc(self, pid, ppid, argv, cwd="/w/a"):
+        d = os.path.join(self.proc, str(pid))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write("%d (claude) S %d 1 1 0" % (pid, ppid))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        os.symlink(cwd, os.path.join(d, "cwd"))
+
+    def test_claude_typed_in_a_pane_resumes(self):
+        self.write_proc(950, 800, ["claude", "--model", "opus", "-c", "fix the bug"])
+        with mock.patch.object(remote, "bridge_of", return_value=None), \
+                mock.patch.object(remote, "_tmux", return_value="800"), \
+                mock.patch.object(remote, "claude_options", return_value=OPTS):
+            plan = remote.restart_plan(950, "0:@3.%4", SID)
+        self.assertEqual(plan["kind"], "claude")
+        self.assertEqual(plan["argv"], ["claude", "--model", "opus", "--resume", SID])
+        # not a claude typed into the pane's shell
+        with mock.patch.object(remote, "bridge_of", return_value=None), \
+                mock.patch.object(remote, "_tmux", return_value="801"), \
+                mock.patch.object(remote, "claude_options", return_value=OPTS):
+            self.assertIn("not the command", remote.restart_plan(950, "0:@3.%4", SID))
+
+    def test_claude_exits_on_two_ctrl_c(self):
+        plan = dict(PLAN, pid=960, kind="claude", argv=["claude", "--resume", SID])
+        self.assertIsNone(remote.restart(plan, wait=1))
+        self.assertEqual(self.sent[:2], [("send-keys", "-t", "%3", "C-c")] * 2)
+        self.assertEqual(self.sent[2][-1], "cd /w/a && claude --resume " + SID)
+
+
+SID = "a13b440b-e066-476c-996a-336b22a380bd"
+OPTS = remote.parse_help_options("""Options:
+  -c, --continue                        Continue the most recent conversation
+  -r, --resume [value]                  Resume a conversation by session ID
+  --add-dir <directories...>            More directories
+  --model <model>                       Model for the current session. U
+  --verbose                             Override verbose mode
+                                        --resume <session-id>, continues that
+""")
+
+
+class ResumeArgvTest(unittest.TestCase):
+    def test_kinds(self):
+        self.assertEqual(OPTS, {"-c": "flag", "--continue": "flag", "-r": "optional",
+                                "--resume": "optional", "--add-dir": "many",
+                                "--model": "one", "--verbose": "flag"})
+
+    def test_keeps_options_drops_prompt_and_picking(self):
+        argv = ["claude", "--model", "opus", "-r", "old", "--add-dir", "a", "b",
+                "--verbose", "hello there", "--model=x"]
+        self.assertEqual(remote.resume_argv(argv, SID, OPTS),
+                         ["claude", "--model", "opus", "--add-dir", "a", "b", "--verbose",
+                          "--model=x", "--resume", SID])
+
+    def test_unknown_option(self):
+        self.assertIn("--weird", remote.resume_argv(["claude", "--weird"], SID, OPTS))
+
+
+class GoToPaneTest(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.reply = "$1 @4"
+        self.enterContext(mock.patch.object(
+            remote, "_tmux",
+            side_effect=lambda *a: self.sent.append(a) or (
+                self.reply if a[0] == "display-message" else "")))
+
+    def test_goes_to_session_window_and_pane(self):
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1/default,1,0"}):
+            self.assertIsNone(remote.go_to_pane("work:@4.%7"))
+        self.assertEqual(self.sent[1:], [("switch-client", "-t", "$1"),
+                                         ("select-window", "-t", "@4"),
+                                         ("select-pane", "-t", "%7")])
+
+    def test_cannot(self):
+        with mock.patch.dict(os.environ, {"TMUX": "x"}):
+            self.assertIn("does not run in tmux", remote.go_to_pane(None))
+            self.reply = None
+            self.assertIn("no longer exists", remote.go_to_pane("0:@0.%0"))
+        self.assertFalse([a for a in self.sent if a[0] != "display-message"])
+
+    def test_outside_tmux_attaches(self):
+        self.reply = "$1 @4"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            argv = remote.go_to_pane("work:@4.%7")
+        self.assertEqual(argv[:4], ["tmux", "attach-session", "-t", "$1"])
+        self.assertIn("goes back to cck", argv[-1])
+        sent = [a for a in self.sent if a[0] not in ("display-message", "show-options")]
+        self.assertEqual(sent, [("select-window", "-t", "@4"), ("select-pane", "-t", "%7")])
+
+
+class TKeyTest(Base):
+    def test_t_goes_or_explains(self):
+        app = tui.App(self.server)
+        app.poll(now=0)
+        select_item(app, "session", lambda it: True)
+        with mock.patch.object(remote, "go_to_pane", return_value=None):
+            app.handle_key("t")
+        self.assertIsNone(app.overlay)
+        self.assertIn("went to tmux pane", app.status)
+        with mock.patch.object(remote, "go_to_pane", return_value=["tmux", "attach-session"]):
+            app.handle_key("t")
+        self.assertEqual(app.foreground, ["tmux", "attach-session"])   # run() runs it
+        self.assertIsNone(app.overlay)
+        app.foreground = None
+        with mock.patch.object(remote, "go_to_pane", return_value="it does not run in tmux"):
+            app.handle_key("t")
+        self.assertIn("it does not run in tmux", " ".join(app.overlay[1]))

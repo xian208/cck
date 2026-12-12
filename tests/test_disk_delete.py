@@ -8,10 +8,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import select_item  # noqa: E402
-from test_disk import DiskBase  # noqa: E402
-from cck import disk, sources, tui  # noqa: E402
+import fixtures as F
+from helpers import select_item
+from test_disk import DiskBase
+
+from cck import disk, sources, tui
 
 
 class DeleteTest(DiskBase):
@@ -85,7 +86,7 @@ class DeleteTest(DiskBase):
         link = self.fx.path(".claude", "plugins", "cache", F.MKT, "superpowers", "6.0.0")
         os.symlink(outside, link)
         self.changed()
-        ok, msg = disk.delete(self.cache_id("superpowers", "6.0.0"))
+        ok, _msg = disk.delete(self.cache_id("superpowers", "6.0.0"))
         self.assertFalse(ok)
         self.assertTrue(os.path.exists(os.path.join(outside, "keep")))
         self.assertTrue(os.path.islink(link))
@@ -215,7 +216,7 @@ class DeleteTest(DiskBase):
         self.assertNotIn("plugin-cache:m1/pA/1.0", ids)
         self.assertNotIn("plugin-cache:m3/pB/1.0", ids)
         for item_id in ("plugin-cache:m1/pA/1.0", "plugin-cache:m3/pB/1.0"):
-            ok, msg = disk.delete(item_id)
+            ok, _msg = disk.delete(item_id)
             self.assertFalse(ok)
         self.assertTrue(os.path.exists(os.path.join(real, "keep")))
 

@@ -11,10 +11,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, run, run_json
+
+from cck import model as M
+from cck import resolve, tui
 
 SEP = " · "
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -83,7 +84,7 @@ class LabelTest(unittest.TestCase):
     def test_display_never_shows_the_id(self):
         s = sess("dd3e603b-0000-4000-8000-000000000002", "/h/x")
         self.assertNotIn("dd3e603b", resolve.session_display(s))
-        self.assertNotIn("dd3e603b", tui.session_label(s, short=True))
+        self.assertNotIn("dd3e603b", resolve.session_display(s, True))
 
     def test_left_pane_uses_the_short_form_when_narrow(self):
         s = sess("a" * 8, "/h/src/a-long-folder-name", None, ms(2026, 12, 9, 10, 32))
@@ -174,7 +175,7 @@ class NoIdOnScreenTest(Base):
                      ["context", home_t[:8]], ["tokens", "--session", F.SID_BG[:8]],
                      ["tokens", "--session", home_t[:8], "--turns", "--results"],
                      ["inventory", "--session", F.SID_BG[:8]], ["disk"], ["remote"]):
-            code, text = run(argv)
+            _code, text = run(argv)
             assert_no_ids(self, text, argv)
 
 
@@ -184,9 +185,9 @@ class SessionByNameTest(Base):
             {"type": "custom-title", "customTitle": title, "sessionId": sid}])
 
     def test_live_session_by_name(self):
-        data = run_json(["tokens", "--session", "hpcjudge-deploy-systemtest-prep", "--json"])
+        data = run_json(["tokens", "--session", "hubstore-deploy-systemtest-prep", "--json"])
         self.assertEqual(data["session"], F.SID_BG)
-        self.assertEqual(data["name"], "hpcjudge-deploy-systemtest-prep")   # next to the id
+        self.assertEqual(data["name"], "hubstore-deploy-systemtest-prep")   # next to the id
         code, text = run(["hooks", "--session", "ubuntu-77"])
         self.assertEqual(code, 0)
         self.assertIn("session: ubuntu-77", text)
@@ -217,7 +218,7 @@ class SessionByNameTest(Base):
         self.changed()
         _, text = run(["sessions"])
         self.assertIn("same" + SEP + "~", text)
-        self.assertIn("same" + SEP + "hpc-arena-server", text)
+        self.assertIn("same" + SEP + "hub-store-server", text)
         err = []
         with unittest.mock.patch.object(sys, "stderr") as stderr:
             stderr.write.side_effect = err.append
@@ -226,10 +227,10 @@ class SessionByNameTest(Base):
         msg = "".join(err)
         self.assertIn("2 sessions are named 'same'", msg)
         self.assertIn("same" + SEP + "~", msg)
-        self.assertIn("same" + SEP + "hpc-arena-server", msg)
+        self.assertIn("same" + SEP + "hub-store-server", msg)
         assert_no_ids(self, msg, "ambiguous")
         # The label cck shows picks one.
-        data = run_json(["tokens", "--session", "same" + SEP + "hpc-arena-server",
+        data = run_json(["tokens", "--session", "same" + SEP + "hub-store-server",
                          "--json"])
         self.assertEqual(data["session"], F.SID_BG)
 
@@ -244,7 +245,7 @@ class SessionByNameTest(Base):
         self.assertNotEqual(lines[0].split("  ")[0], lines[1].split("  ")[0])
 
 
-import unittest.mock  # noqa: E402
+import unittest.mock
 
 if __name__ == "__main__":
     unittest.main()

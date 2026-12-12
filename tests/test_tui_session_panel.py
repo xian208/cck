@@ -1,6 +1,6 @@
 """The bottom panel of the session side and the TOOLS: the selected
-session in the left pane, every row of the session tree, the Unused
-plugins and Disk usage items and their rows. Each is at most three lines
+session in the left pane, every row of the session tree, the Switches
+and Disk usage items and their rows. Each is at most three lines
 in the head / key point / facts form of the project panel ("! " in the
 warn color only when something needs doing, nothing cut with "…" at 80
 columns). Also: words instead of the +N / -N / ?N / n/c codes where the
@@ -14,10 +14,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, goto_node, run, select_item  # noqa: E402
-from cck import resolve, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, goto_node, run, select_item
+
+from cck import model as M
+from cck import resolve, tui
 
 H = 40   # four panel lines on screen: a panel still uses at most three
 # Wording that calls a restart a reload (users read it as /reload-plugins).
@@ -40,6 +41,11 @@ def panel(app, width, h=H):
 
 
 class PanelChecks:
+    @staticmethod
+    def note(app):
+        row = app.selected_row() if app.focus == "right" else None
+        return row["node"].note.split("; ")[0] if row and row["kind"] == "node" else "\0"
+
     def check_panel(self, app, width, where):
         texts, roles = panel(app, width)
         shown = [t for t in texts if t]
@@ -55,7 +61,8 @@ class PanelChecks:
                 self.assertIn("warn", roles.get(y, set()), where)
         for t, role in zip(texts, app._panel_roles):
             if role in ("dim", "warn"):   # the facts and a "!" line are never cut
-                self.assertNotIn("…", t, where)
+                # (a hook's command is shortened in its note on purpose)
+                self.assertNotIn("…", t.replace(self.note(app), ""), where)
             self.assertIsNone(RELOAD_WORDS.search(t), where)
         return texts, roles
 
@@ -74,7 +81,7 @@ class SessionPanelTest(PanelChecks, Base):
                 texts, _ = self.check_panel(app, w, (sid, w))
                 s = app.current()["session"]
                 head = texts[0]
-                self.assertTrue(head.startswith(tui.session_label(s)), texts)
+                self.assertTrue(head.startswith(resolve.session_display(s)), texts)
                 self.assertIn(tui.PANEL_SEP + tui.word_state(s.state), head)
                 self.assertIn(tui.short_path(s.cwd, self.home), head)
                 self.assertNotIn("…", texts[0], texts)
@@ -92,8 +99,8 @@ class SessionPanelTest(PanelChecks, Base):
     def test_bg_session_example(self):
         app = self.session_app(F.SID_BG)
         texts, roles = panel(app, 80)
-        self.assertEqual(texts[0], "hpcjudge-deploy-systemtest-prep  \u00b7  blocked  \u00b7  "
-                         "~/service/hpc-arena-server")
+        self.assertEqual(texts[0], "hubstore-deploy-systemtest-prep  \u00b7  blocked  \u00b7  "
+                         "~/service/hub-store-server")
         self.assertEqual(texts[1], "! restart to apply the settings: drops 2 skills")
         # dim facts: the id is there, the MCP trouble too
         self.assertNotIn("dd3e603b", " ".join(texts))   # no id on screen
@@ -107,15 +114,15 @@ class SessionPanelTest(PanelChecks, Base):
         with mock.patch.object(resolve, "version_behind", lambda v: None):
             out = tui.session_panel(s, d, "/h", 77)
         self.assertEqual([r for _, r in out], ["head", None, "dim"])
-        self.assertEqual(out[0][0], "n  \u00b7  idle  \u00b7  ~/src")
+        self.assertEqual(out[0][0], "n  \u00b7  idle  \u00b7  ~/src  \u00b7  Claude Code 2.1.339")
         self.assertFalse(out[1][0].startswith("!"))
         self.assertIn("no restart needed", out[1][0])
         self.assertEqual(out[2][0], "1 skill: source not found  \u00b7  10 not compared")
 
     def test_old_version_warns(self):
         s = M.Session(session_id="dd3e603b-x", short_id="dd3e603b",
-                      cwd="/h/service/hpc-arena-server",
-                      name="hpcjudge-deploy-systemtest-prep", state="blocked",
+                      cwd="/h/service/hub-store-server",
+                      name="hubstore-deploy-systemtest-prep", state="blocked",
                       kind="background", pending={"+": 0, "-": 30, "?": 1},
                       version="2.1.317")
         d = M.SessionDetail(session=s, not_compared=[M.NotCompared("x")] * 10,
@@ -125,8 +132,11 @@ class SessionPanelTest(PanelChecks, Base):
             for w in (77, 117):
                 out = tui.session_panel(s, d, "/h", w)
                 self.assertEqual(len(out), 3, out)
-                self.assertEqual(out[0][0], "hpcjudge-deploy-systemtest-prep  \u00b7  "
-                                 "blocked  \u00b7  ~/service/hpc-arena-server")
+                self.assertTrue(out[0][0].startswith(
+                    "hubstore-deploy-systemtest-prep  \u00b7  blocked  \u00b7  "
+                    "~/service/hub-store-server"), out)
+                # the version only where it fits after the folder
+                self.assertEqual("Claude Code 2.1.317" in out[0][0], w == 117, out)
                 self.assertTrue(out[1][0].startswith("! restart"), out)
                 self.assertIn("drops 30 skills", out[1][0])
                 self.assertIn("old version 2.1.317 (2.1.339 installed)", out[1][0])
@@ -160,8 +170,8 @@ class SessionPanelTest(PanelChecks, Base):
         app.handle_key("e")
         self.assertIsNotNone(app.overlay)
         text = " ".join(app.overlay[1])
-        for want in ("hpcjudge-deploy-systemtest-prep", "background",
-                     "MCP pending: playwright", "restart", "~/service/hpc-arena-server"):
+        for want in ("hubstore-deploy-systemtest-prep", "background",
+                     "MCP pending: playwright", "restart", "~/service/hub-store-server"):
             self.assertIn(want, text)
         self.assertNotIn("dd3e603b", text + app.overlay[0])   # no id on screen
         self.assertIsNone(RELOAD_WORDS.search(text), text)
@@ -189,7 +199,7 @@ class SessionTreePanelTest(PanelChecks, Base):
                 kinds = set()
                 for path, r in each_row(app, rw):
                     n = r["node"]
-                    texts, roles = self.check_panel(app, w, (sid, w, path, n.name))
+                    texts, _roles = self.check_panel(app, w, (sid, w, path, n.name))
                     kinds.add(n.kind)
                     warn = texts[1].startswith("! ") if len(texts) > 1 else False
                     ref = n.ref
@@ -197,7 +207,7 @@ class SessionTreePanelTest(PanelChecks, Base):
                         self.assertEqual(warn, ref.diff in ("+", "-"), texts)
                     elif n.kind == "group" and n.group == "attention":
                         self.assertTrue(warn, texts)
-                    elif not n.attention:
+                    elif not (n.attention or n.warn):
                         self.assertFalse(warn, texts)
                 self.assertTrue({"skill", "group", "plugin", "hook", "server"} <= kinds,
                                 kinds)
@@ -206,18 +216,21 @@ class SessionTreePanelTest(PanelChecks, Base):
         app = self.tree_app(F.SID_BG)
         goto(app, "Needs attention", "frontend-design", width=85)
         texts, roles = panel(app, 120)
-        self.assertTrue(texts[0].startswith("frontend-design"), texts)
-        self.assertTrue(texts[1].startswith("! restart drops it: "), texts)
+        self.assertTrue(texts[0].startswith("skill frontend-design"), texts)
+        self.assertIn("(a restart drops it)", texts[1])
+        self.assertTrue(texts[1].startswith("! "), texts)
         self.assertIn("warn", roles[1])
-        # the description moved to the facts line
-        self.assertIn("Guidance", texts[2])
+        # why, and the description, on the facts line
+        self.assertIn("plugin frontend-design@claude-plugins-official is off here", texts[2])
+        self.assertIn("Guidance", panel(app, 160)[0][2])   # when there is room
 
     def test_agent_row_names_reload_plugins(self):
         app = self.tree_app(F.SID_BG)
         goto_node(app, lambda n: n.name == "frontend-design:fd-reviewer", "Agents",
                   width=85)
         texts, _ = panel(app, 120)
-        self.assertTrue(texts[1].startswith("! /reload-plugins or a restart drops it"), texts)
+        self.assertTrue(texts[1].startswith("! "), texts)
+        self.assertIn("(/reload-plugins or a restart drops it)", texts[1])
 
     def test_attention_group(self):
         app = self.tree_app(F.SID_HOME)
@@ -241,12 +254,12 @@ class ToolPanelTest(PanelChecks, Base):
         return app
 
     def test_items_and_rows(self):
-        for tool in ("unused", "disk"):
+        for tool in ("switches", "disk"):
             for w in (80, 120):
                 app = self.tool_app(tool)
                 texts, _ = self.check_panel(app, w, (tool, w))
                 self.assertTrue(texts[0].startswith(
-                    "Unused plugins" if tool == "unused" else "Disk usage"), texts)
+                    "Switches" if tool == "switches" else "Disk usage"), texts)
                 app.focus = "right"
                 rw = app._layout(H, w)[1]
                 for i, r in enumerate(app.right_rows(rw)):
@@ -276,15 +289,6 @@ class PanelLinesTest(unittest.TestCase):
         out = tui.panel_lines(["a"], ["b"], [["x" * 90], ["short fact"]], 40)
         self.assertEqual(out[2], ("short fact", "dim"))
 
-    def test_node_counts_skills(self):
-        leaves = [M.TreeNode(key="skill:p:%d" % i, kind="skill", title="p:%d" % i,
-                             diff="-", act="yes", exp="no") for i in range(30)]
-        node = M.TreeNode(key="group:attention", kind="group", title="NEEDS ATTENTION (30)",
-                          children=leaves)
-        out = tui.snode_panel(node, 77)
-        self.assertEqual(out[1], ("! restart drops 30 skills: the settings changed since "
-                                  "the session started", "warn"))
-
 
 class NoReloadWordingTest(Base):
     """A restart is never called a reload: /reload-plugins does not add or
@@ -309,7 +313,7 @@ class NoReloadWordingTest(Base):
         for sid in (F.SID_HOME, F.SID_BG):
             for w in (80, 120):
                 app = tui.App(self.home)
-                select_item(app, "session", lambda it: it["session"].session_id == sid)
+                select_item(app, "session", lambda it, sid=sid: it["session"].session_id == sid)
                 app.focus = "right"
                 rw = app._layout(H, w)[1]
                 for _, r in each_row(app, rw):
@@ -327,56 +331,6 @@ class WordsNotSymbolsTest(Base):
     """Wide panes say "restart adds 2", "1 unknown source", "not compared";
     the +2 / ?1 / n/c codes only when the pane is too narrow."""
 
-    def test_summary(self):
-        d = self.detail(F.SID_HOME)
-        wide = tui.session_summary(d, 85)
-        self.assertIn("restart adds 2", wide)
-        self.assertIn("drops 1", wide)
-        self.assertNotIn("pending", wide)
-        self.assertNotRegex(wide, r"[+\-?]\d")
-        self.assertNotIn("n/c", wide)
-        narrow = tui.session_summary(d, 30)
-        self.assertRegex(narrow, r"\+2")
-
-    def test_summary_words(self):
-        d = M.SessionDetail(
-            session=M.Session(session_id="s", short_id="s", cwd="/x",
-                              pending={"+": 0, "-": 0, "?": 1}),
-            loaded=["a"], expected=M.ExpectedSkills(cwd="/x", skills=[]),
-            not_compared=[M.NotCompared("c")], mcp=M.McpStatus(pending=[], failed=[]))
-        text = tui.session_summary(d, 85)
-        self.assertIn("1 source not found", text)
-        self.assertIn("1 not compared", text)
-        self.assertNotIn("?1", text)
-
-    def test_state_column(self):
-        for w in range(40, 130):
-            head = tui.session_header(w)
-            add = tui._session_line(w, "+", "  a", {"act": "no", "exp": "yes",
-                                                    "src": "user", "status": "not yet"})
-            drop = tui._session_line(w, "-", "  b", {"act": "yes", "exp": "no",
-                                                     "src": "user", "status": "plug off"})
-            unk = tui._session_line(w, "?", "  c", {"act": "yes", "exp": "unk",
-                                                    "src": "", "status": "no src"})
-            for line in (head, add, drop, unk):
-                self.assertEqual(tui.dwidth(line), w, (w, line))
-            if tui.is_wide(w):
-                at = head.index("state")
-                self.assertEqual(add.index("+ after restart"), at, (w, add))
-                self.assertEqual(drop.index("- after restart"), at, (w, drop))
-                self.assertEqual(unk.index("no source found"), at, (w, unk))
-            else:
-                self.assertEqual(add[1:4].strip(), "+")
-                self.assertNotIn("restart", add)
-
-    def test_reason_aggregate_words(self):
-        self.assertEqual(tui.reason_text("-30", 80), "restart drops 30")
-        self.assertEqual(tui.reason_text("+2", 80), "restart adds 2")
-        self.assertEqual(tui.reason_text("?1", 80), "1 not found")
-        self.assertEqual(tui.reason_text("n/c16", 80), "16 not compared")
-        self.assertEqual(tui.reason_text("-30 ?1 n/c16", 80), "-30 ?1 n/c16")   # too long
-        self.assertEqual(tui.reason_text("-30", 60), "-30")   # narrow column: codes
-
     def test_rendered_session_view(self):
         for w in (80, 120):
             app = tui.App(self.home)
@@ -389,3 +343,13 @@ class WordsNotSymbolsTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class LeftRowVersionTest(unittest.TestCase):
+    def test_no_version_in_the_left_row(self):
+        # the version is on the right pane's first line instead
+        s = M.Session(session_id="a" * 36, short_id="aaaaaaaa", cwd="/h/p", state="idle",
+                      version="2.1.345", name="podcast", label="podcast")
+        row = tui.left_text({"kind": "session", "session": s}, 32, "/h", False)
+        self.assertRegex(row, r"^   podcast +idle$")

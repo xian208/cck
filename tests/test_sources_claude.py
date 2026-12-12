@@ -15,10 +15,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 
 class ClaudeTest(Base):
@@ -263,7 +264,7 @@ class StopRunningTest(Base):
                 mock.patch.dict(os.environ, {"CCK_CLAUDE_BIN": "/bin/sleep"}), \
                 mock.patch.object(sources, "_allowed", lambda a: True):
             start = time.monotonic()
-            out, how = sources._run_claude(["30"])
+            out, _how = sources._run_claude(["30"])
         self.assertLess(time.monotonic() - start, 5)
         self.assertIs(out, M.UNKNOWN)
         self.assertFalse(sources._running)

@@ -10,9 +10,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, goto_plugin, select_item  # noqa: E402
-from cck import tui  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, select_item
+
+from cck import tui
 
 H = 40   # four panel lines on screen: the panel still uses at most three
 
@@ -57,9 +58,10 @@ class RowPanelTest(Base):
                 if t.startswith("! "):
                     self.assertIn("warn", roles.get(y, set()), where)
             # the facts line (dim) and the key line are never cut
+            note = r["node"].note.split("; ")[0] or "\0"   # a hook's command: shortened
             for t, role in zip(texts, app._panel_roles):
                 if role in ("dim", "warn"):
-                    self.assertNotIn("…", t, where)
+                    self.assertNotIn("…", t.replace(note, ""), where)
             kinds.add(r["node"].kind)
         return kinds
 
@@ -81,13 +83,13 @@ class RowPanelTest(Base):
         app = self.project_app(self.server)
         app.focus = "left"
         got, roles = self.panel(app, 80)
-        self.assertTrue(got[0].startswith("~/service/hpc-arena-server  ·  project"), got)
+        self.assertTrue(got[0].startswith("~/service/hub-store-server  ·  project"), got)
         self.assertEqual(got[1], "! ghost-plugin is in settings but not installed")
         self.assertIn("warn", roles[1])
 
     def test_path_row_is_not_selected(self):
         app = self.project_app(self.server)
-        goto(app, "Plugins")
+        goto(app, "Skills")
         app.handle_key("enter")
         rows = app.right_rows(80)
         self.assertEqual(rows[0]["kind"], "path")
@@ -96,32 +98,41 @@ class RowPanelTest(Base):
         app.handle_key("up")
         self.assertEqual(app.right_sel, 1)
 
+    def plugin_panel(self, app, pid, width=80):
+        """The panel of plugin pid (no Plugins group any more: its node in
+        Inventory.plugins, which Switches and Needs attention use)."""
+        inv = app.inventory()[0]
+        n = next(x for x in inv.plugins if x.target.plugin.id == pid)
+        out = tui.node_panel(n, None, width - 3, inv)
+        texts = [t for t, _ in out] + [""] * (4 - len(out))
+        return texts, {i: {r} for i, (_, r) in enumerate(out) if r}
+
     def test_missing_plugin_warns(self):
         app = self.project_app(self.server)
-        goto_plugin(app, F.GHOST)
-        texts, roles = self.panel(app, 80)
-        self.assertTrue(texts[0].startswith("ghost-plugin"), texts)
-        self.assertEqual(texts[1], "! on in user settings, but not installed")
+        texts, roles = self.plugin_panel(app, F.GHOST)
+        self.assertTrue(texts[0].startswith("plugin ghost-plugin"), texts)
+        self.assertEqual(texts[1], "! named in settings but not installed")
         self.assertIn("warn", roles[1])
+        self.assertIn("set in user settings", texts[2])
         # the Needs attention group lists it too, with the same panel
         goto(app, "Needs attention", "ghost-plugin")
         self.assertEqual(self.panel(app, 80)[0][1], texts[1])
 
     def test_plugin_panel(self):
         app = self.project_app(self.server)
-        goto_plugin(app, F.FRONTEND)
-        texts, roles = self.panel(app, 80)
-        self.assertTrue(texts[0].startswith("frontend-design"), texts)
-        self.assertEqual(texts[1], "on in user settings, turned off here by local settings")
+        texts, roles = self.plugin_panel(app, F.FRONTEND)
+        self.assertTrue(texts[0].startswith("plugin frontend-design"), texts)
+        self.assertEqual(texts[1], "off here")
         self.assertNotIn("warn", roles.get(1, set()))
         self.assertIn("1.2.0 available", texts[2])
         self.assertIn("dim", roles[2])
+        texts, _ = self.plugin_panel(app, F.FRONTEND, 120)
+        self.assertIn("set in local settings", texts[2])   # what turns it off here
 
     def test_builtin_plugin_is_short(self):
         app = self.project_app(self.server)
-        goto(app, "Plugins", "cc-plugin-plugin-authoring")
-        texts, _ = self.panel(app, 80)
-        self.assertEqual(texts[1], "built-in plugin, on: no settings file names it")
+        texts, _ = self.plugin_panel(app, "cc-plugin-plugin-authoring@builtin")
+        self.assertEqual(texts[1], "on, read-only")
         self.assertNotIn("enabledPlugins", " ".join(texts))   # that is in e
         self.assertEqual(texts[3], "")
 
@@ -133,7 +144,7 @@ class RowPanelTest(Base):
         self.assertEqual(texts[1], "3 on")
         self.assertEqual(texts[3], "")
         goto(app, "MCP servers")
-        texts, roles = self.panel(app, 80)
+        texts, _roles = self.panel(app, 80)
         self.assertTrue(texts[0].startswith("MCP servers ("), texts)
         self.assertIn("enter:", texts[2])
 
@@ -144,11 +155,12 @@ class RowPanelTest(Base):
         self.assertTrue(texts[1].startswith("! "), texts)
         self.assertIn("login", texts[1])
         self.assertIn("warn", roles[1])
-        self.assertIn("1.2k", texts[2])   # the tokens move to the facts
-        # A calm server: the tokens are the key point.
+        self.assertIn("1.2k", texts[2])   # the tokens on the facts line
+        # A calm server: its state, then the tokens.
         goto(app, "MCP servers", "claude.ai Notion")
         texts, roles = self.panel(app, 80)
-        self.assertIn("301", texts[1])
+        self.assertEqual(texts[1], "on")
+        self.assertIn("301", texts[2])
         self.assertNotIn("warn", roles.get(1, set()))
 
     def test_mcp_server_while_measuring_and_failed(self):
@@ -156,8 +168,8 @@ class RowPanelTest(Base):
             app = self.project_app(self.server)
             goto(app, "MCP servers", "local-db")
             texts, _ = self.panel(app, 80)
-        self.assertTrue(texts[0].startswith("local-db"), texts)
-        self.assertEqual(texts[1], "loaded in its newest session here")
+        self.assertTrue(texts[0].startswith("MCP server local-db"), texts)
+        self.assertIn("loaded in its newest session here", texts[2])
         self.assertIn("tokens unknown", texts[2])
         self.assertEqual(texts[3], "")
 
@@ -165,7 +177,9 @@ class RowPanelTest(Base):
         app = self.project_app(self.server)
         goto(app, "Skills", "superpowers", "brainstorming")
         texts, _ = self.panel(app, 80)
-        self.assertTrue(texts[0].startswith("brainstorming  ·  superpowers"), texts)
+        self.assertTrue(texts[0].startswith("skill brainstorming  ·  in superpowers"), texts)
+        self.assertIn("has no effect on plugin skills", texts[1])   # writing it is ignored
+        self.assertIn("used 1x", texts[2])
         self.assertEqual(texts[3], "")
 
     def test_skill_group_panel(self):

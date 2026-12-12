@@ -11,9 +11,12 @@ import threading
 import unittest
 from unittest import mock
 
+# the repository (for cck) and this folder (for helpers), so the module
+# also runs on its own
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from cck import resolve, sources, tui  # noqa: E402
+from cck import resolve, sources, tui
 
 
 def _pair(i):
@@ -119,8 +122,8 @@ class ScanTest(unittest.TestCase):
         with mock.patch.object(sources, "_open_transcript", lambda p: Counting(real(p))):
             sources.loaded_skills(self.path)
             sources.session_mcp_tools(self.path)
-            sources.hook_injections(self.path)
-            sources.hook_run_counts(self.path)
+            sources.hook_scan(self.path)[0]
+            sources.hook_scan(self.path)[1]
             sources.context_parts(self.path)
             sources.mcp_instruction_names(self.path)
         # one pass builds the index; each reader then iterates only the
@@ -138,7 +141,7 @@ class ScanTest(unittest.TestCase):
                                                       "hookEvent": "SessionStart",
                                                       "content": ["x" * 30]}}) + "\n"
         self.write(rec(False) + rec(True))
-        self.assertEqual([i["chars"] for i in sources.hook_injections(self.path)["items"]],
+        self.assertEqual([i["chars"] for i in sources.hook_scan(self.path)[0]["items"]],
                          [30])
 
     def test_partial_last_line_still_read(self):
@@ -151,7 +154,13 @@ class ScanTest(unittest.TestCase):
 
 class LoaderOneBuildTest(unittest.TestCase):
     def test_newer_inputs_wait_for_the_running_build(self):
-        loader = tui.Loader(background=True, context=False)
+        # No fake HOME here: a background Loader would start "claude plugin
+        # list", "plugin details" and the bundled-skill search against the
+        # real ~/.claude and claude, in threads that outlive this test and
+        # write into the next test's fake HOME (test_tui_app's skill counts).
+        with mock.patch.object(resolve, "prefetch_list"), \
+                mock.patch.object(resolve, "prefetch_bundled"):
+            loader = tui.Loader(background=True, context=False)
         gate, calls = threading.Event(), []
 
         def build(d, ctx, detail, **kw):

@@ -3,6 +3,7 @@ measuring claude-code-remote and the appended prompt (3 runs each way),
 the Token usage rows, profiles and their guarded write to
 .claude/settings.local.json, the TUI (p, y, c, e) and cck remote/profile."""
 
+import datetime
 import io
 import json
 import os
@@ -13,15 +14,17 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto_name, run, select_item  # noqa: E402
-from cck import cli, mcpswitch, profiles, remote, resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, goto_name, run, select_item
+
+from cck import mcpswitch, profiles, remote, resolve, sources, tui
+from cck import model as M
 
 UUID = "0a1b2c3d-1111-4222-8333-444455556666"
 SECRET_URL = "https://bridge.invalid/SECRET-url-77"
 SECRET_HDR = "SECRET-header-value-99"
-PID, WRAPPER = 4242, 4241
+# Not 4242, the pid of the listed session SID_HOME: that one is merged (MergedTest).
+PID, WRAPPER = 4343, 4341
 ALLOWED = ["list_sessions", "get_session", "list_triggers"]   # list_triggers: not offered
 TOOLS = {"list_sessions": 300, "get_session": 200, "create_trigger": 5000,
          "update_environment": 4000}
@@ -85,15 +88,23 @@ class RemoteBase(Base):
         sources._run_context = fake_run
         self.changed()
 
-    def add_proc(self, pid, argv, cwd=None):
+    def add_proc(self, pid, argv, cwd=None, ppid=None):
         d = os.path.join(self.proc, str(pid))
         os.makedirs(d, exist_ok=True)
+        if ppid is not None:   # comm with a space and a ")", as the kernel may write
+            with open(os.path.join(d, "stat"), "w") as f:
+                f.write("%d (a b) c) S %d %d 0 0\n" % (pid, ppid, ppid))
         with open(os.path.join(d, "cmdline"), "wb") as f:
             f.write(b"\0".join(a.encode() for a in argv) + b"\0")
         link = os.path.join(d, "cwd")
         if os.path.lexists(link):
             os.remove(link)
         os.symlink(cwd or self.cwd, link)
+
+    def argv(self, pid):
+        """The command line of a fake process."""
+        with open(os.path.join(self.proc, str(pid), "cmdline"), "rb") as f:
+            return f.read().decode().rstrip("\0").split("\0")
 
     def end_session(self):
         for pid in (PID, WRAPPER):
@@ -273,7 +284,8 @@ class LeftOutTest(RemoteBase):
     def write_transcript(self):
         path = self.fx.transcript(self.cwd, UUID)
         tools = [{"name": "mcp__claude-code-remote__" + t, "description": "d" * (n * 3 - 60),
-                  "schema": {"type": "object"}} for t, n in TOOLS.items()]
+                  "schema": {"description": "d" * (n * 3 - 60), "type": "object"}}
+                 for t, n in TOOLS.items()]
         rec = {"type": "attachment", "uuid": "u1", "parentUuid": None, "sessionId": UUID,
                "cwd": self.cwd, "timestamp": "2026-12-09T07:00:00.000Z",
                "attachment": {"type": "prompt_snapshot", "tools": tools}}
@@ -290,7 +302,7 @@ class LeftOutTest(RemoteBase):
         srv = next(r for r in u.rows if r.item == "claude-code-remote")
         self.assertEqual(srv.state, "not measured")
         self.assertIn("leaves a server named claude-code-remote out", srv.detail)
-        code, out = run(["remote"])
+        _code, out = run(["remote"])
         self.assertIn("leaves a server named", out)
         app = tui.App(self.home, loader=tui.Loader(context=True))
         select_item(app, "remote", lambda it: it["remote"]["pid"] == PID)
@@ -366,6 +378,43 @@ class RowsTest(RemoteBase):
         self.assertIn("Before / after: claude-code-remote and its prompt took 11.5k tokens",
                       " ".join(u.notes))
         self.assertIn("now 2.5k", " ".join(u.notes))
+
+    def test_session_numbers_stay_until_measured(self):
+        """A session remote-control started: its transcript's numbers for
+        claude-code-remote and claude-artifacts are not dropped (they were: the
+        MCP group fell to the folder's at-start tools)."""
+        from cck import inventory
+
+        def row(server, tool, n):
+            return M.TokenRow(key="MCP:" + server, item=server, kind="MCP", at_start=n,
+                              state="loaded", loaded=True, children=[M.TokenRow(
+                                  key="t", item=tool, kind="MCP tool", at_start=n,
+                                  state="loaded", loaded=True)])
+        own = [row("claude-code-remote", "list_sessions", 1100),
+               row("claude-artifacts", "guide", 900),
+               M.TokenRow(key="MCP:docs", item="docs", kind="MCP", at_start=70)]
+        base = M.TokenUsage(mode="session", dir=self.cwd, rows=own)
+        s = remote.public(self.sess())
+        for entry in (None, {"why": "not measured yet: x"}):
+            u = resolve.remote_token_usage(self.cwd, M.UNKNOWN, s, entry, base=base)
+            rows = {r.item: r for r in u.rows}
+            self.assertEqual(rows["claude-code-remote"].at_start, 1100)
+            self.assertEqual(rows["claude-code-remote"].state, "loaded")
+            self.assertIn("transcript", rows["claude-code-remote"].detail)
+            self.assertTrue(rows["claude-code-remote"].children[0].by_remote)
+            self.assertEqual(rows["claude-artifacts"].at_start, 900)
+            self.assertTrue(rows["claude-artifacts"].by_remote)
+            mcp = inventory.build(self.cwd, M.UNKNOWN, usage=u, mcp=[], hooks=[],
+                                  states=resolve.overview(self.cwd, with_tokens=False).states)
+            group = next(n for n in mcp.nodes if n.group == "mcp")
+            self.assertEqual(group.tokens, 2070)
+        self.assertFalse([r for r in own + own[0].children if r.by_remote])  # not changed
+        # Measured: /context's numbers for claude-code-remote; artifacts still the session's.
+        u = resolve.remote_token_usage(self.cwd, M.UNKNOWN, s, remote.measure(self.sess()),
+                                       base=base)
+        rows = {r.item: r for r in u.rows}
+        self.assertEqual(rows["claude-code-remote"].at_start, 9500)
+        self.assertEqual(rows["claude-artifacts"].at_start, 900)
 
     def test_measuring_and_why(self):
         u = self.usage(entry={"why": "not measured: the session has ended (x)"})
@@ -506,20 +555,19 @@ class ProfileTest(Base):
 
     def test_changed_while_writing_is_not_overwritten(self):
         self.write({"a": 1})
-
-        def meddle():
-            with open(self.path, "w") as f:
-                json.dump({"a": 2, "other": True}, f)
         calls = []
 
         def twice():
+            # another program writes each time: the second write has the
+            # same size, and on a coarse clock often the same mtime too
             calls.append(1)
-            meddle()
+            with open(self.path, "w") as f:
+                json.dump({"a": 1 + len(calls), "other": True}, f)
         res = profiles.apply(self.d, {"permissions": {"deny": ["mcp__x"]}},
                              _before_replace=twice)
         self.assertFalse(res["ok"])
         self.assertEqual(len(calls), 2)            # read again and retried once
-        self.assertEqual(self.read(), {"a": 2, "other": True})
+        self.assertEqual(self.read(), {"a": 3, "other": True})
         self.assertFalse([n for n in os.listdir(os.path.dirname(self.path))
                           if n.endswith(".tmp")])
 
@@ -593,6 +641,18 @@ class TuiTest(RemoteBase):
         self.assertIn("claude-code-remote", names)
         self.assertIn("Remote-control prompt", names)
         self.assertIn("claude-artifacts", names)
+
+    def test_rebuild_with_new_inputs(self):
+        # A second build of the same remote session (new inputs after a
+        # refresh) once got the key of the first build as the previous
+        # measurement: "'tuple' object has no attribute 'get'".
+        app = self.app()
+        it = app.current()
+        loader = app.loader
+        self.assertEqual(loader.inventory(self.cwd, remote_sess=it["remote"])[0].mode, "remote")
+        loader.refresh()   # what the poll does when a watched file changes
+        inv = loader.inventory(self.cwd, remote_sess=it["remote"])[0]
+        self.assertEqual(inv.mode, "remote")
 
     def test_screens_80_120(self):
         app = self.app()
@@ -756,6 +816,147 @@ class TuiTest(RemoteBase):
         app.load()
         self.assertFalse([it for it in app.items if it["kind"] == "remote"])
         self.assertIsNot(app.current(), None)
+
+
+BRIDGE = 4000
+BRIDGE_ARGV = ["claude", "remote-control", "--name", "cck", "--spawn", "worktree"]
+
+
+class BridgeTest(RemoteBase):
+    """Which claude remote-control started each session (/proc parents)."""
+
+    def second(self, pid, ppid):
+        bdir = self.fx.path(".claude", "bridge-spawn", "1b2c3d4e-1111-4222-8333-444455556677-cd")
+        os.makedirs(bdir, exist_ok=True)
+        mcp = os.path.join(bdir, "mcp.json")
+        with open(self.mcp) as a, open(mcp, "w") as b:
+            b.write(a.read())
+        self.add_proc(pid, [self.fx.claude_bin, "--mcp-config", mcp], ppid=ppid)
+        self.changed()
+
+    def test_parent_and_siblings(self):
+        self.add_proc(BRIDGE, BRIDGE_ARGV)
+        self.add_proc(PID, self.argv(PID), ppid=BRIDGE)
+        # the second one through a bg-pty-host wrapper
+        self.add_proc(4601, ["claude", "bg-pty-host", "--"], ppid=BRIDGE)
+        self.second(4600, 4601)
+        found = {x["pid"]: x for x in remote.find_sessions()}
+        self.assertEqual(set(found), {PID, 4600})
+        for x in found.values():
+            self.assertEqual(x["bridge"], {"pid": BRIDGE, "name": "cck"})
+            self.assertEqual(x["siblings"], 2)
+        self.assertEqual(remote.bridge_words(found[PID]),
+                         "started by remote-control cck (2 sessions)")
+        self.assertEqual(remote.bridge_words(found[PID], short=True), "remote-control cck")
+        self.assertEqual(remote.public(found[PID])["bridge"]["name"], "cck")
+
+    def test_unknown_parent(self):
+        sess = self.sess()   # no stat file: the parent is not known
+        self.assertIsNone(sess["bridge"])
+        self.assertEqual(sess["siblings"], 0)
+        self.assertIsNone(remote.bridge_words(sess))
+        self.add_proc(4700, ["claude", "remote-control"])   # no --name: its pid
+        self.add_proc(PID, self.argv(PID), ppid=4700)
+        self.assertEqual(remote.bridge_words(self.sess()), "started by remote-control pid 4700")
+
+    def test_other_parent_is_not_a_bridge(self):
+        self.add_proc(4800, ["/bin/bash"], ppid=1)
+        self.add_proc(PID, self.argv(PID), ppid=4800)
+        self.assertIsNone(self.sess()["bridge"])
+
+
+class GoneFolderTest(RemoteBase):
+    """remote-control removed the session's bridge-spawn folder while the
+    session still runs: its start time comes from /proc, and cck says why
+    it cannot read or measure it."""
+
+    def setUp(self):
+        super().setUp()
+        hz = os.sysconf("SC_CLK_TCK")
+        boot = 1790000000
+        with open(os.path.join(self.proc, "stat"), "w") as f:
+            f.write("cpu  1 2 3\nbtime %d\nprocesses 9\n" % boot)
+        fields = ["S"] + ["0"] * 18 + [str(3600 * hz)]   # fields 3..22: starttime 1 h
+        with open(os.path.join(self.proc, str(PID), "stat"), "w") as f:
+            f.write("%d (claude) %s\n" % (PID, " ".join(fields)))
+        self.want = datetime.datetime.fromtimestamp(boot + 3600).strftime(
+            "%Y-%m-%dT%H:%M:%S")
+        __import__("shutil").rmtree(self.bdir)
+        self.changed()
+
+    def test_started_from_proc_and_why(self):
+        sess = self.sess()
+        self.assertEqual(sess["started"], self.want)
+        self.assertIn("is gone", sess["mcp"]["error"])
+        why = remote.measure(sess)["why"]
+        self.assertIn("bridge-spawn folder", why)
+        self.assertEqual(self.calls, [])          # no /context run without the files
+
+    def test_start_time_unknown_without_proc_stat(self):
+        os.remove(os.path.join(self.proc, "stat"))
+        self.assertIsNone(self.sess()["started"])
+
+
+class MergedTest(RemoteBase):
+    """remote-control started a session the session list has (the same
+    pid): one line in SESSIONS, "r" before its state, and the session's
+    own view with the rows remote-control adds."""
+    H = 34
+
+    def setUp(self):
+        super().setUp()
+        self.end_session()
+        self.cwd = self.home
+        self.add_proc(BRIDGE, BRIDGE_ARGV)
+        self.add_proc(4242, [self.fx.claude_bin, "--mcp-config", self.mcp,
+                             "--append-system-prompt-file", self.prompt,
+                             "--allowedTools=" + ",".join(
+                                 "mcp__claude-code-remote__" + t for t in ALLOWED)],
+                      cwd=self.home, ppid=BRIDGE)
+        self.changed()
+
+    def app(self):
+        app = tui.App(self.home, loader=tui.Loader(context=True))
+        select_item(app, "session", lambda it: it["session"].session_id == F.SID_HOME)
+        return app
+
+    def test_one_line_with_r(self):
+        app = self.app()
+        self.assertFalse([it for it in app.items if it["kind"] == "remote"])
+        it = app.current()
+        self.assertEqual(it["remote"]["pid"], 4242)
+        line = tui.left_text(it, 32, self.home, True)
+        self.assertRegex(line, r" r (! )?busy$")
+        panel = " ".join(t for t, _ in app.panel(110))
+        self.assertIn("started by remote-control cck", panel)
+        other = [x for x in app.items if x["kind"] == "session" and x is not it]
+        self.assertTrue(other)
+        self.assertFalse([x for x in other if x.get("remote")])
+
+    def test_session_view_with_remote_rows(self):
+        app = self.app()
+        self.assertIn("Remote-control session", app.right_title(110))
+        inv = app.inventory()[0]
+        self.assertEqual(inv.mode, "session")
+        groups = {n.group: n for n in inv.nodes}
+        self.assertIn("conversation", groups)        # still the session's own view
+        mcp = [n.name for n in groups["mcp"].children]
+        self.assertIn("claude-code-remote", mcp)
+        self.assertIn("claude-artifacts", mcp)
+        self.assertIn("Remote-control prompt", [n.name for n in groups["system"].children])
+        self.assertIn("the session's own numbers", " ".join(inv.notes))
+        srv = next(n for n in groups["mcp"].children if n.name == "claude-code-remote")
+        self.assertEqual({k.name for k in srv.children}, set(TOOLS))
+
+    def test_p_on_claude_code_remote(self):
+        app = self.app()
+        app.focus = "right"
+        goto_name(app, "claude-code-remote", 110)
+        app.handle_key("p")
+        self.assertIsNotNone(app.overlay)
+        self.assertTrue(app.overlay[0].startswith("profile "), app.overlay[0])
+        self.assertIn("mcp__claude-code-remote__create_trigger", flat(app.overlay[1]))
+        app.handle_key("x")
 
 
 class CliTest(RemoteBase):

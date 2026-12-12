@@ -12,10 +12,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, run, run_json, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, run, run_json, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 ARGV = ["-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
@@ -485,18 +486,31 @@ class TuiTest(Base):
         lines = app.detail_lines(self.W, 3)
         self.assertEqual(app._panel_roles[0], "head")
         self.assertIn("claude.ai Notion", lines[0])
-        self.assertIn("301", lines[1])
+        self.assertIn("301 tokens in context, 207 more when used", lines[2])
+
+    def plugin_node(self, app, name):
+        """A plugin's node (Inventory.plugins: no Plugins group any more)."""
+        app.right_rows(self.W)
+        return next(n for n in app.inventory()[0].plugins if n.name == name)
 
     def test_plugin_and_skill_tokens(self):
         app = self.project_app(self.server)
-        c7 = self.select(app, "Plugins", "context7")
-        self.assertEqual(c7["node"].target.tokens, 0)   # at the start; was unk
-        self.assertEqual(c7["node"].at_start, 0)
-        text = " ".join(explained_lines(app))
-        self.assertIn("Tokens: 0 in the context", text)
-        self.assertIn("1,245 more", text)   # all its tools, when used
-        sp = self.select(app, "Plugins", "superpowers")
-        self.assertEqual(sp["node"].target.tokens, 848)   # keeps claude plugin details
+        c7 = self.plugin_node(app, "context7")
+        self.assertEqual(c7.target.tokens, 0)   # at the start; was unk
+        self.assertEqual(c7.at_start, 0)
+        self.assertEqual(c7.when_used, 1245)     # all its tools, when used
+        # Switches says the same (its MCP server is counted under it)
+        select_item(app, "tool", lambda it: it["tool"] == "switches")
+        app.sw_dir = self.server
+        app.expanded.add(tui.SW_FREE)
+        rows = app.right_rows(self.W)
+        row = next(r for r in rows if r.get("sw") is not None
+                   and r["sw"].key == "plugin:" + c7.target.plugin.id)
+        text = " ".join(explained_lines(app, row, rows))
+        self.assertIn("When used: 1,245 tokens", text)
+        select_item(app, "project", lambda it: it["project"].path == self.server)
+        sp = self.plugin_node(app, "superpowers")
+        self.assertEqual(sp.target.tokens, 848)   # keeps claude plugin details
         brain = self.select(app, "Skills", "superpowers", "brainstorming")
         self.assertRegex(brain["text"], r"\b80\b")
 
@@ -505,7 +519,8 @@ class TuiTest(Base):
             app = self.project_app(self.server)
             app.right_rows(self.W)
             line = app.right_summary(self.W)
-            c7 = self.select(app, "Plugins", "context7")["node"]
+            app.right_rows(self.W)
+            c7 = next(n for n in app.inventory()[0].plugins if n.name == "context7")
         self.assertIn("tokens at start: not measured: /context failed", line)
         # Not measured: the plugin keeps the "plugin details" number.
         self.assertIsNone(c7.target.context)

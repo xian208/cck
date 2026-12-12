@@ -8,10 +8,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto_plugin, node_rows, select_item  # noqa: E402
-from cck import sources, tui  # noqa: E402
-from cck.tui import node_at  # noqa: E402
+import fixtures as F
+from helpers import Base, goto_plugin, node_rows, select_item
+
+from cck import tui
+from cck.tui import node_at
 
 
 class SelectionTest(Base):
@@ -23,7 +24,7 @@ class SelectionTest(Base):
 
     def toggles(self):
         return [c["argv"] for c in self.fx.argv_calls()
-                if c["argv"][0] == "plugin" and c["argv"][1] in sources.TOGGLE_VERBS]
+                if c["argv"][0] == "plugin" and c["argv"][1] in ("enable", "disable")]
 
     def rebuilt(self, app, change):
         """Make app show a copy of its inventory with the shown level's
@@ -44,6 +45,7 @@ class SelectionTest(Base):
         self.assertNotEqual(before, [r["node"].name for r in node_rows(app)])
         self.assertEqual(app.selected_row(120)["node"].target.plugin.id, F.SUPERPOWERS)
         app.handle_key("o")
+        app.handle_key("y")
         self.assertEqual([a[2] for a in self.toggles()], [F.SUPERPOWERS])
         self.changed()
 

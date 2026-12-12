@@ -7,9 +7,10 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from helpers import select_item  # noqa: E402
-from test_tui_app import H, W, SharedHomeApp  # noqa: E402
-from cck import tui  # noqa: E402
+from helpers import select_item
+from test_tui_app import H, SharedHomeApp, W
+
+from cck import tui
 
 
 def text_of(lines, span):
@@ -51,6 +52,15 @@ class StylesTest(SharedHomeApp, unittest.TestCase):
             self.app.focus = "left"
             lines, spans = self.screen(h, w)
             self.check_bounds(lines, spans, w)
+
+    def test_every_listed_key_is_colored(self):
+        lines, spans = self.screen()
+        keys = self.roles(lines, spans, "key")
+        for k in ("tab", "r", "R", "?", "q"):
+            self.assertIn(k, keys)
+        self.app.handle_key("/")
+        lines, spans = self.screen()
+        self.assertIn("esc", self.roles(lines, spans, "key"))
 
     def test_project_view_roles(self):
         lines, spans = self.screen()

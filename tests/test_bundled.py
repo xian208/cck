@@ -18,10 +18,17 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import NOT_FOUND, Base, explained, goto, run, select_item  # noqa: E402
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import NOT_FOUND, Base, run
+
+from cck import model as M
+from cck import resolve, sources, tui
+
+
+def _scan(exe, entries):
+    """{name: evidence | None} for {name: description} (sources._scan_pairs)."""
+    got = sources._scan_pairs(exe, list(entries.items()))
+    return {n: got[(n, d)] for n, d in entries.items()}
 
 
 class BundledEvidenceTest(Base):
@@ -309,7 +316,7 @@ def _filler(rng, size):
 
 # the executable search must be fast and give the same answers
 class FastScanTest(unittest.TestCase):
-    ENTRIES = {
+    ENTRIES = {  # noqa: RUF012 - read only
         "simplify": "Review the changed code for reuse, simplification, efficiency.",
         "code-review": "Review a pull request for bugs and regressions.",
         "loop": "Run a prompt or slash command on a recurring interval",
@@ -341,23 +348,23 @@ class FastScanTest(unittest.TestCase):
                 parts.append(k[:rng.randrange(1, len(k) + 1)] if rng.random() < 0.3 else k)
                 parts.append(_filler(rng, rng.randrange(0, 40)))
             data = b"".join(parts)
-            self.assertEqual(sources._scan(self.exe(data), self.ENTRIES),
+            self.assertEqual(_scan(self.exe(data), self.ENTRIES),
                              _reference(data, self.ENTRIES), data[:200])
 
     def test_needle_at_file_start_and_end(self):
         k = b'simplifyReview the changed code for reuse, simplification, efficiency.'
         for data in (k, b"zz" + k, k + b"zz", b'"loop"', b"x'init'"):
-            self.assertEqual(sources._scan(self.exe(data), self.ENTRIES),
+            self.assertEqual(_scan(self.exe(data), self.ENTRIES),
                              _reference(data, self.ENTRIES), data)
         # A needle whose anchor byte sits before offset 0 must not wrap around.
-        self.assertIsNone(sources._scan(self.exe(b"oop\""), {"loop": ""})["loop"])
+        self.assertIsNone(_scan(self.exe(b"oop\""), {"loop": ""})["loop"])
 
     def test_overlapping_needles_are_all_seen(self):
         # The quoted name ends inside the description: a non-overlapping
         # scan could consume one and miss the other.
         d = "loop\" runs a prompt on a recurring interval forever"
         data = b'xx"loop" runs a prompt on a recurring interval forever'
-        self.assertEqual(sources._scan(self.exe(data), {"loop": d}), {"loop": "desc"})
+        self.assertEqual(_scan(self.exe(data), {"loop": d}), {"loop": "desc"})
 
     def test_utf16_needles_are_not_anchored_on_nul(self):
         _, groups = sources._anchored(_needles(self.ENTRIES))
@@ -379,7 +386,7 @@ class FastScanTest(unittest.TestCase):
                 pass
         t_old = time.perf_counter() - t0
         t0 = time.perf_counter()
-        sources._scan(exe, self.ENTRIES)
+        _scan(exe, self.ENTRIES)
         t_new = time.perf_counter() - t0
         self.assertLess(t_new * 2, t_old, (t_new, t_old))   # about 5x here
 
@@ -498,20 +505,6 @@ class BundledSessionTest(Base):
         for d in details:
             self.assertIn("simplify", d.bundled)
 
-    def test_name_only_evidence_is_probably(self):
-        F._write_jsonl(self.fx.transcript(self.home, F.SID_HOME), [
-            F._skill_listing(["init", "loop"], True, self.home, F.SID_HOME, 1)])
-        self.changed()
-        d = self.detail(F.SID_HOME)
-        self.assertEqual(d.bundled["init"].evidence, M.EVIDENCE_NAME)
-        self.assertEqual(d.bundled["loop"].evidence, M.EVIDENCE_DESC)
-        rows = {r["name"]: r for r in tui.session_rows(d, 80, {"group:bundled": True})
-                if r["kind"] == "sskill"}
-        self.assertIn("probably bundled with Claude Code " + F.CC_VERSION,
-                      rows["init"]["reason"])
-        self.assertIn("bundled", rows["loop"]["text"])
-        self.assertIn("bundled with Claude Code " + F.CC_VERSION, rows["loop"]["reason"])
-
     def test_unknown_name_stays_question_mark(self):
         F._write_jsonl(self.fx.transcript(self.home, F.SID_HOME), [
             F._skill_listing(["mystery-skill"], True, self.home, F.SID_HOME, 1)])
@@ -573,7 +566,7 @@ class SessionVersionTest(Base):
         text = resolve.bundled_text(b)
         self.assertIn("checked against 2.1.337; session ran 2.1.317", text)
         self.assertIn("checked against 2.1.330; session ran 2.1.317; only its name",
-                      resolve.bundled_text(M.Bundled("x", M.EVIDENCE_NAME, "2.1.330",
+                      resolve.bundled_text(M.Bundled("x", "name", "2.1.330",
                                                      session_version="2.1.317")))
         self.assertEqual(resolve.bundled_text(M.Bundled("x", M.EVIDENCE_DESC, "2.1.337")),
                          "bundled with Claude Code 2.1.337")
@@ -751,23 +744,6 @@ class BundledSeenElsewhereTest(Base):
         # the TUI explain overlay uses the same sentence
         self.assertIn(resolve.seen_sentence(s.seen_in), tui.skill_status_text(s))
 
-    def test_tui_row_and_description(self):
-        bundled = resolve.extra_skill_groups(None, self.runner)[-1]
-        s = [x for x in bundled if x.name == "simplify"][0]
-        self.assertIn("seen in %s" % F.CC_VERSION, tui.skill_row_text(s, 100))
-        app = tui.App(self.runner)
-        select_item(app, "project", lambda it: it["project"].path == self.runner)
-        goto(app, "Skills", "Bundled with Claude Code", "simplify", width=100)
-        # the bottom panel's key point; e says it in full
-        self.assertIn("seen in %s" % F.CC_VERSION, app.detail_text(400))
-        text = explained(app)
-        sentence = "No session has run in this directory yet; it was seen in %s" % (
-            F.CC_VERSION)
-        # once: the status line leaves out what the explain summary says
-        self.assertEqual(text.count(sentence), 1, text)
-        self.assertEqual(text.count("used 1x"), 1, text)
-        self.assertNotIn("Used 1x", text)
-
 
 # disableBundledSkills
 class DisableBundledTest(Base):
@@ -776,20 +752,6 @@ class DisableBundledTest(Base):
         F._write(os.path.join(self.runner, ".claude", "settings.local.json"),
                  json.dumps({"disableBundledSkills": True}))
         self.changed()
-
-    def test_groups_and_overview(self):
-        bundled = resolve.extra_skill_groups(None, self.runner)[-1]
-        self.assertTrue(bundled)
-        self.assertEqual({s.off_by for s in bundled}, {M.LAYER_LOCAL})
-        _, text = run(["overview", "--dir", self.runner])
-        self.assertIn("simplify (off: disableBundledSkills in local)", text)
-        # Another directory without the setting is not affected.
-        self.assertEqual({s.off_by for s in resolve.extra_skill_groups(None, self.server)[-1]},
-                         {None})
-        row = tui._skill_row(bundled[0], 100, None)
-        self.assertIn("disableBundledSkills", row["text"])
-        self.assertIn("local", row["text"])
-        self.assertIn("locl", tui._skill_row(bundled[0], 40, None)["text"])   # narrow
 
     def test_explain(self):
         ex = resolve.explain("simplify", self.runner)
@@ -851,26 +813,6 @@ class NonBooleanDisableBundledTest(Base):
         self.assertIn(resolve.BUNDLED_OFF_UNKNOWN, ex.summary)
         rows = {r.layer: r for r in ex.layers if r.key == "disableBundledSkills"}
         self.assertIs(rows[M.LAYER_LOCAL].value, M.UNKNOWN)
-
-    def test_groups_cli_and_tui(self):
-        bundled = resolve.extra_skill_groups(None, self.runner)[-1]
-        self.assertTrue(bundled)
-        self.assertEqual({s.off_by for s in bundled}, {M.UNKNOWN})
-        _, text = run(["overview", "--dir", self.runner])
-        self.assertIn("simplify (disableBundledSkills unknown)", text)
-        row = tui._skill_row(bundled[0], 100, None)
-        self.assertIn("unk (disableBundledSkills)", row["text"])
-        app = tui.App(self.runner)
-        select_item(app, "project", lambda it: it["project"].path == self.runner)
-        row = goto(app, "Skills", "Bundled with Claude Code", "simplify", width=100)
-        self.assertIn("load state unknown", row["text"])
-        self.assertNotIn("unk ", row["text"])
-        # The status is in the row and in e (explain); the bar says what it does.
-        self.assertNotIn("Unknown:", app.detail_text(200))
-        text = explained(app)
-        self.assertIn("disableBundledSkills is unknown (a settings file could not be read",
-                      text)
-        self.assertIn("so whether it loads here is unknown", text)
 
     def test_session_diff_not_compared(self):
         layers = sources.read_settings_layers(self.runner)

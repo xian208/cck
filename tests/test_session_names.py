@@ -2,11 +2,11 @@
 info lines of the left pane."""
 
 import json
-import os
 import unittest
 from unittest import mock
 
 from helpers import Base, F, M, resolve, run, select_item, sources
+
 from cck import tui
 
 
@@ -54,13 +54,33 @@ class TranscriptTitlesTest(Base):
         ss = {s.session_id: s for s in resolve.session_list()}
         # pid file name (derived) with no transcript title; background: agents name
         self.assertEqual(ss[F.SID_HOME].name, "ubuntu-77")
-        self.assertEqual(ss[F.SID_BG].name, "hpcjudge-deploy-systemtest-prep")
+        self.assertEqual(ss[F.SID_BG].name, "hubstore-deploy-systemtest-prep")
         F.append_records(self.fx.transcript(self.home, F.SID_HOME),
                          [title("ai-title", "fix the left pane")])
         self.changed()
         ss = {s.session_id: s for s in resolve.session_list()}
         self.assertEqual(ss[F.SID_HOME].name, "fix the left pane")
         self.assertEqual(ss[F.SID_HOME].name_source, "ai-title")
+
+
+class OwnRunsTest(Base):
+    """cck's own "claude -p /context" runs register as busy interactive
+    sessions in claude agents --json: they are not listed."""
+
+    def test_own_pid_recorded_and_expires(self):
+        sources.run_claude(["plugin", "list", "--json"])
+        pid = self.fx.argv_calls()[-1]["pid"]
+        self.assertIn(pid, sources.own_pids())
+        later = __import__("time").monotonic() + sources.OWN_PID_KEEP + 1
+        self.assertNotIn(pid, sources.own_pids(now=later))
+
+    def test_session_list_skips_own_pids(self):
+        ids = {s.session_id for s in resolve.session_list()}
+        self.assertIn(F.SID_HOME, ids)   # pid 4242
+        with mock.patch.object(sources, "own_pids", return_value={4242}):
+            ids = {s.session_id for s in resolve.session_list()}
+        self.assertNotIn(F.SID_HOME, ids)
+        self.assertIn(F.SID_BG, ids)
 
 
 class LeftPaneNameTest(unittest.TestCase):
@@ -73,12 +93,12 @@ class LeftPaneNameTest(unittest.TestCase):
         return tui.left_text({"kind": "session", "session": s}, width, "/h", False)
 
     def test_name_not_id(self):
-        s = self.session("hpcjudge-deploy-systemtest-prep")
+        s = self.session("hubstore-deploy-systemtest-prep")
         for w in (16, 24, 32):
             text = self.row(s, w)
             self.assertEqual(tui.dwidth(text), w, (w, text))
             self.assertNotIn("dd3e603b", text)
-            self.assertIn("hpcjudge" if w > 16 else "hpcjud", text)
+            self.assertIn("hubstore" if w > 16 else "hubsto", text)
         self.assertTrue(self.row(s, 32).rstrip().endswith("blocked"), self.row(s, 32))
         self.assertTrue(self.row(s, 24).rstrip().endswith("blocked"), self.row(s, 24))
         self.assertTrue(self.row(s, 16).rstrip().endswith("blkd"), self.row(s, 16))
@@ -142,7 +162,7 @@ class AttentionMarkTest(unittest.TestCase):
                                    loading=True)["attention"])
 
     def test_fits_24_and_32(self):
-        long = "hpcjudge-deploy-systemtest-prep"
+        long = "hubstore-deploy-systemtest-prep"
         for name in (long, "cck \u89d2\u8272\u5ba1\u67e5 and a long tail", "x"):
             for state, word in (("blocked", "blocked"), ("idle", "idle")):
                 it = self.item(self.session({"+": 1, "-": 0, "?": 0}, name=name,
@@ -180,15 +200,14 @@ class StaleDiffsTest(unittest.TestCase):
 class SessionFactsTest(unittest.TestCase):
     """The bottom panel's plain words for what the left pane line leaves out."""
 
-    def facts(self, pending, nc=0, **kw):
+    def facts(self, pending, **kw):
         s = M.Session(session_id="s", short_id="s", cwd="/h/src/app", name="n",
                       pending=pending, **kw)
-        return tui.session_facts(s, "/h", nc)
+        return tui.session_facts(s, "/h")
 
     def test_restart_words(self):
-        self.assertEqual(self.facts({"+": 0, "-": 30, "?": 0}, 10),
-                         ["restart drops 30 skills", "10 skills not compared",
-                          "folder ~/src/app"])
+        self.assertEqual(self.facts({"+": 0, "-": 30, "?": 0}),
+                         ["restart drops 30 skills", "folder ~/src/app"])
         self.assertEqual(self.facts({"+": 2, "-": 1, "?": 0}),
                          ["restart adds 2 skills", "restart drops 1 skill",
                           "folder ~/src/app"])
@@ -204,21 +223,20 @@ class SessionFactsTest(unittest.TestCase):
     def test_order(self):
         with mock.patch.object(resolve, "version_behind",
                                lambda v: "2.1.339" if v == "2.1.317" else None):
-            f = self.facts({"+": 0, "-": 3, "?": 1}, 10, version="2.1.317",
+            f = self.facts({"+": 0, "-": 3, "?": 1}, version="2.1.317",
                            reloaded_at="2026-12-08T10:35:00Z")
         self.assertEqual(f[0], "restart drops 3 skills")
         self.assertEqual(f[1], "old version 2.1.317 (current 2.1.339)")
         self.assertTrue(f[2].startswith("reloaded ") and f[2].endswith("need restart"))
-        self.assertEqual(f[3:], ["1 skill: source not found", "10 skills not compared",
-                                 "folder ~/src/app"])
+        self.assertEqual(f[3:], ["1 skill: source not found", "folder ~/src/app"])
 
     def test_loading(self):
         s = M.Session(session_id="s", short_id="s", cwd="/h", pending=M.UNKNOWN)
-        self.assertEqual(tui.session_facts(s, "/h", 4, loading=True),
+        self.assertEqual(tui.session_facts(s, "/h", loading=True),
                          ["restart diff checking…", "folder ~"])
 
     def test_no_codes(self):
-        for line in self.facts({"+": 22, "-": 130, "?": 14}, 110):
+        for line in self.facts({"+": 22, "-": 130, "?": 14}):
             for code in ("n/c", "?1", "-1", "+2"):
                 self.assertNotIn(code, line, line)
 
@@ -257,18 +275,18 @@ class ProjectBadgeWordsTest(Base):
 
 class CliNamesTest(Base):
     def test_text_and_json(self):
-        code, text = run(["sessions"])
-        self.assertIn("hpcjudge-deploy-systemtest-prep", text)
+        _code, text = run(["sessions"])
+        self.assertIn("hubstore-deploy-systemtest-prep", text)
         self.assertNotIn("dd3e603b", text)   # the id stays in --json only
         d = json.loads(run(["sessions", "--json"])[1])
         s = {x["session"]["short_id"]: x["session"] for x in d["sessions"]}
-        self.assertEqual(s["dd3e603b"]["name"], "hpcjudge-deploy-systemtest-prep")
+        self.assertEqual(s["dd3e603b"]["name"], "hubstore-deploy-systemtest-prep")
         self.assertIn("name_source", s["dd3e603b"])
 
     def test_filter_by_name(self):
-        code, text = run(["sessions", "hpcjudge"])
+        code, text = run(["sessions", "hubstore"])
         self.assertEqual(code, 0)
-        self.assertIn("hpcjudge-deploy-systemtest-prep", text)
+        self.assertIn("hubstore-deploy-systemtest-prep", text)
         self.assertNotIn("ubuntu-77", text)
         d = json.loads(run(["sessions", "ubuntu-77", "--json"])[1])
         self.assertEqual([x["session"]["session_id"] for x in d["sessions"]], [F.SID_HOME])
@@ -279,7 +297,7 @@ class TuiSearchSessionTest(Base):
         app = tui.App(self.home)
         app.loader.sessions()
         app.handle_key("/")
-        for ch in "hpcjudge":
+        for ch in "hubstore":
             app.handle_key(ch)
         app.handle_key("enter")
         hits = app.session_hits()

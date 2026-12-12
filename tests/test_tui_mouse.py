@@ -6,9 +6,9 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto, select_item  # noqa: E402
-from cck import tui  # noqa: E402
+from helpers import Base, goto, select_item
+
+from cck import tui
 
 H, W = 30, 100
 
@@ -22,9 +22,9 @@ class MouseTest(Base):
         self.lw, self.rw, self.body = self.app._layout(H, W)
 
     def in_plugins(self):
-        """Into the Plugins group, focus back on the list (as after a
-        click elsewhere)."""
-        goto(self.app, "Plugins", "superpowers", width=self.rw)
+        """Into the Skills group (a plugin's row is there), focus back on
+        the list (as after a click elsewhere)."""
+        goto(self.app, "Skills", "superpowers", width=self.rw)
         self.app.focus = "left"
         self.lines = self.app.render(H, W)
 
@@ -69,20 +69,18 @@ class MouseTest(Base):
 
     def test_click_fold_mark_opens_at_once(self):
         a = self.app
-        y = self.row_y(lambda r: r["kind"] == "node" and r["node"].name == "Plugins")
+        y = self.row_y(lambda r: r["kind"] == "node" and r["node"].name == "Skills")
         self.assertEqual(self.click(y, self.lw + 2), "enter")
-        self.assertEqual(a.inv_path(), ["plugins"])
+        self.assertEqual(a.inv_path(), ["skills"])
         self.assertEqual(self.lines[5][self.lw + 2], tui.BACK_MARK)
 
     def test_wheel_moves_the_list_under_the_pointer(self):
         a = self.app
         self.click(10, self.lw + 10, "down")
         self.assertEqual(a.focus, "right")
-        first = a.right_sel
-        self.click(10, self.lw + 10, "down")
-        self.assertGreater(a.right_sel, first)
+        self.assertGreater(a.right_sel, 0)
         self.click(10, self.lw + 10, "up")
-        self.assertEqual(a.right_sel, first)
+        self.assertEqual(a.right_sel, 0)
 
     def test_header_click_sorts(self):
         # A click on a column name sorts by it; again: the other way.
@@ -100,10 +98,10 @@ class MouseTest(Base):
         self.lines = a.render(H, W)
         self.assertIn("size\u25bc", self.lines[4])
         self.click(4, self.lines[4].index("item"))
-        self.assertEqual(a.disk_sort, "item")
+        self.assertEqual(a.sorts["disk"][0], "item")
         self.assertIn("item\u25b2", self.lines[4])
         self.click(4, self.lines[4].index("size"))
-        self.assertEqual(a.disk_sort, "size")
+        self.assertEqual(a.sorts["disk"][0], "size")
         self.changed()       # the choice is remembered in ~/.cache/cck
 
     def test_keys_line_click(self):

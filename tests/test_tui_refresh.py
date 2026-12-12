@@ -8,9 +8,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, goto_plugin, select_item  # noqa: E402
-from cck import tui  # noqa: E402
+import fixtures as F
+from helpers import Base, goto_plugin, select_item
+
+from cck import tui
 
 
 class PollTest(Base):
@@ -50,6 +51,7 @@ class PollTest(Base):
         app = self.app_at_superpowers()
         calls = len(self.fx.argv_calls())
         app.handle_key("o")
+        app.handle_key("y")
         self.changed()
         new = [c["argv"][:2] for c in self.fx.argv_calls()[calls:]]
         self.assertEqual(new[0], ["plugin", "disable"])

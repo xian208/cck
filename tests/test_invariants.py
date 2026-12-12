@@ -19,11 +19,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import ROOT, Base, run, run_json  # noqa: E402
-from cck import cli, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import ROOT, Base, run, run_json
 
+from cck import cli, sources, tui
+from cck import model as M
 
 ALLOWED = (["plugin", "list", "--json"], ["agents", "--json"])
 CJK = re.compile("[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f"
@@ -268,7 +268,6 @@ class NoCjkTest(unittest.TestCase):
         text = "\n".join(tui.HELP_TEXT + [tui.LEGEND_PLUGINS, tui.LEGEND_SESSION,
                                           tui.SEARCH_KEYS_LINE, tui.SEARCH_KEYS_LINE_SHORT,
                                           *tui.MARK_WORD.values(), *tui.SRC_WORD.values(),
-                                          *tui.SECTIONS,
                                           tui.CLOSE_TEXT])
         self.assertIsNone(CJK.search(text))
         self.assertIsNone(CJK.search(cli.build_parser().format_help()))

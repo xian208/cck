@@ -1,7 +1,7 @@
 """resolve.inventory: the right pane's drill-down tree (kind -> owner ->
 item) in project and session mode, its sort order, the Needs attention
 group, the System group (Autocompact buffer, hook injections), state words
-and cck inventory; sources.hook_injections and sources.context_now."""
+and cck inventory; sources.hook_scan and sources.context_now."""
 
 import json
 import os
@@ -11,15 +11,16 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, run, run_json  # noqa: E402
-from cck import inventory as I  # noqa: E402
-from cck import model as M  # noqa: E402
-from cck import remote, resolve, sources  # noqa: E402
+import fixtures as F
+from helpers import Base, run, run_json
+
+from cck import inventory as I
+from cck import model as M
+from cck import remote, resolve, sources
 
 EMAIL = "someone.private@example.invalid"
 INJECT_SECRET = "SECRET-injected-context-5c1e"
-UNK = re.compile(r"(?<![A-Za-z])(unk|unknown)(?![A-Za-z])", re.I)
+UNK = re.compile(r"(?<![A-Za-z])(unk|unknown)(?![A-Za-z])", re.IGNORECASE)
 SP_ID = "superpowers@" + F.MKT
 
 
@@ -87,6 +88,10 @@ def assert_sorted(test, nodes, top=False):
     if top and any(n.group == "attention" for n in nodes):
         test.assertEqual(nodes[0].group, "attention")
         nodes = nodes[1:]
+    if any(n.source for n in nodes):   # synced skills: by source, then name
+        keys = [(I.source_rank(n), n.name.lower()) for n in nodes]
+        test.assertEqual(keys, sorted(keys), [n.name for n in nodes])
+        return
     t = [n.tokens for n in nodes]
     known = [x for x in t if x is not None]
     test.assertEqual(known, sorted(known, reverse=True), [n.name for n in nodes])
@@ -108,8 +113,7 @@ class InvBase(Base):
         t = self.fx.transcript(self.server, F.SID_BG)
         with open(t, "a", encoding="utf-8") as f:
             f.write("\n")   # the fixture's last line is cut off
-            for r in records:
-                f.write(json.dumps(r) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in records)
         self.changed()
         return t
 
@@ -156,7 +160,7 @@ class InvBase(Base):
 class ReaderTest(InvBase):
     def test_hook_injections_sizes_only(self):
         t = self.session_records()
-        got = sources.hook_injections(t)
+        got = sources.hook_scan(t)[0]
         self.assertEqual(got["compacts"], 1)
         items = [(i["event"], i["hook"], i["owner"], i["chars"], i["segment"])
                  for i in got["items"]]
@@ -194,7 +198,7 @@ class ReaderTest(InvBase):
         sources.json.loads = spy
         try:
             sources.reset_memo()
-            sources.hook_injections(t)
+            sources.hook_scan(t)[0]
             sources.context_now(t)
             sources.reset_memo()
             self.session()
@@ -220,8 +224,10 @@ class ProjectModeTest(InvBase):
         self.assertEqual([(k.kind, k.name, k.state) for k in inv.nodes[0].children],
                          [("plugin", "ghost-plugin", "not installed")])
         self.assertTrue(inv.warn)
-        for g in ("MCP servers", "Skills", "Agents", "System", "Hooks", "Plugins"):
+        for g in ("MCP servers", "Skills", "Agents", "System", "Hooks"):
             self.assertIn(g, names)
+        # Plugins span the other groups: no group of their own (inv.plugins).
+        self.assertNotIn("Plugins", names)
         self.assertTrue(all(n.kind == "group" for n in inv.nodes))
         # kind -> owner -> item
         notion = find(inv, "mcp/claude.ai Notion")
@@ -242,6 +248,42 @@ class ProjectModeTest(InvBase):
         self.assertEqual((agent.tokens, agent.state), (82, "on"))
         self.assertEqual(agent.actions, ("e",))
 
+    def test_user_skills_are_switchable(self):
+        """Batch switch A4: a skill that is not a plugin's gets o (it is
+        switched by skillOverrides in .claude/settings.local.json); its
+        switch is on unless skillOverrides hides it here."""
+        inv = self.project()
+        user = find(inv, "skills/dir:skills/vercel-react-best-practices")
+        self.assertEqual(user.actions, ("o", "O", "e"))
+        self.assertIsInstance(user.target, M.Skill)
+        self.assertIs(user.switch_on, True)
+        simplify = find(inv, "skills/bundled/simplify")   # project settings: "off"
+        self.assertIn("o", simplify.actions)
+        self.assertIs(simplify.switch_on, False)
+        brain = find(inv, "skills/plugin:%s/superpowers:brainstorming" % SP_ID)
+        self.assertNotIn("o", brain.actions)               # the plugin is the switch
+
+    def test_shadowed_and_unreadable_skills_are_not_switchable(self):
+        dup = os.path.join(self.server, ".claude", "skills", "vercel-react-best-practices")
+        os.makedirs(dup)
+        with open(os.path.join(dup, "SKILL.md"), "w") as f:
+            f.write("---\nname: vercel-react-best-practices\ndescription: x\n---\n")
+        self.changed()
+        inv = self.project()
+        shadowed = [n for n in nodes_of(inv) if n.kind == "skill"
+                    and n.name == "vercel-react-best-practices"
+                    and n.state == "not loaded: shadowed"]
+        self.assertTrue(shadowed)
+        for n in shadowed:
+            self.assertNotIn("o", n.actions)
+        with open(os.path.join(self.server, ".claude", "settings.local.json"), "w") as f:
+            f.write("{bad")
+        self.changed()
+        inv = self.project()
+        for n in nodes_of(inv):
+            if n.kind == "skill":
+                self.assertNotIn("o", n.actions, n.key)
+
     def test_mcp_rows_carry_the_switch_target(self):
         inv = self.project()
         for n in find(inv, "mcp").children:
@@ -252,11 +294,11 @@ class ProjectModeTest(InvBase):
         self.assertEqual(local.target[0], F.MCP_LOCAL)
         self.assertEqual(local.state, "on")
 
-    def test_plugins_group_has_no_double_total(self):
+    def test_plugin_nodes_outside_the_tree(self):
         inv = self.project()
-        plugins = find(inv, "plugins")
-        self.assertIsNone(plugins.tokens)
-        sp = find(inv, "plugins/" + SP_ID)
+        self.assertNotIn("plugins", [n.key for n in nodes_of(inv)])
+        sp = next(n for n in inv.plugins if n.key == "plugins/" + SP_ID)
+        self.assertNotIn(sp, nodes_of(inv))
         self.assertEqual(sp.state, "on")
         self.assertEqual(sp.target.plugin.id, SP_ID)
         self.assertEqual(sp.actions, ("o", "O", "e"))
@@ -302,16 +344,6 @@ class ProjectModeTest(InvBase):
         keys = [k.key for _, k in I.walk(inv.nodes) if k.kind == "skill"]
         self.assertEqual(len(keys), len(set(keys)))      # once
 
-    def test_plugins_unknown_not_counted_as_off(self):
-        import dataclasses
-        states = [dataclasses.replace(st, effective=M.UNKNOWN) if i == 0 else st
-                  for i, st in enumerate(resolve.overview(self.server,
-                                                          with_tokens=False).states)]
-        inv = resolve.inventory(self.server, self.ctx(), states=states)
-        g = find(inv, "plugins")
-        on = sum(1 for st in states if st.effective is True)
-        off = sum(1 for st in states if st.effective is False)
-        self.assertEqual(g.state, "%d on, %d off, 1 not known" % (on, off))
 
     def test_system_group(self):
         inv = self.project()
@@ -321,7 +353,7 @@ class ProjectModeTest(InvBase):
                          (33000, True, "reserved", "buffer"))
         # The buffer is listed first (largest) but not added to the total.
         self.assertIs(system.children[0], buf)
-        cats = dict((n, t) for n, t, _ in F.CTX_CATEGORIES)
+        cats = {n: t for n, t, _ in F.CTX_CATEGORIES}
         # deferred tools load only when used: not in the total
         self.assertEqual(system.tokens, cats["System prompt"] + cats["System tools"]
                          + cats["MCP server instructions"])
@@ -423,6 +455,16 @@ class SessionModeTest(InvBase):
             self.assertEqual(k.state_short, "restart")
         assert_sorted(self, inv.nodes, top=True)
 
+    def test_session_user_skill_is_switchable(self):
+        self.session_records()
+        inv = self.session()
+        user = find(inv, "skills/dir:skills/vercel-react-best-practices")
+        self.assertIn("o", user.actions)
+        self.assertIsInstance(user.target, M.Skill)
+        self.assertIs(user.switch_on, True)
+        self.assertEqual(user.ref.title, "vercel-react-best-practices")   # still the leaf
+        self.assertNotIn("o", find(inv, "skills/bundled/simplify").actions)
+
     def test_loaded_skill_words(self):
         self.session_records()
         inv = self.session()
@@ -430,7 +472,7 @@ class SessionModeTest(InvBase):
         self.assertEqual(brain.state, "on, loaded")
         self.assertEqual(brain.tokens, 80)
         self.assertIsInstance(brain.ref, M.TreeNode)
-        sp = find(inv, "plugins/" + SP_ID)
+        sp = next(n for n in inv.plugins if n.key == "plugins/" + SP_ID)
         self.assertEqual(sp.state, "on, loaded")
 
     def test_mcp_setting_and_actual(self):
@@ -558,6 +600,10 @@ class CliTest(InvBase):
         self.assertIn("MCP servers", out)
         self.assertIn("Autocompact buffer", out)
         self.assertIsNone(UNK.search(out.split("\n\n")[1]))
+        # Plugins (Inventory.plugins, not a group of the tree) are listed too.
+        tail = out[out.index("\nPlugins "):]
+        self.assertIn("counted in other groups", tail.split("\n")[1])
+        self.assertRegex(tail, r"\n  superpowers +on")
         data = run_json(["inventory", "--dir", self.server, "--json"])
         self.assertEqual(data["mode"], "project")
         self.assertEqual(data["used"], F.CTX_TOTAL)

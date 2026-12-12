@@ -14,10 +14,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import ROOT, Base, goto_plugin, run, run_json  # noqa: E402
-from cck import cli, resolve, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import ROOT, Base, goto_plugin, run, run_json
+
+from cck import cli, resolve, tui
+from cck import model as M
 
 
 class CliTest(unittest.TestCase):
@@ -55,7 +56,7 @@ class CliTest(unittest.TestCase):
             self.assertIn(key, st[F.SUPERPOWERS])
 
     def test_overview_home_marks(self):
-        code, text = run(["overview", "--dir", self.fx.home, "--json"])
+        _code, text = run(["overview", "--dir", self.fx.home, "--json"])
         d = json.loads(text)
         self.assertTrue(d["is_home"])
         self.assertTrue({s["mark"] for s in d["states"]} <= {"G", " ", "=", "-", "!"})
@@ -74,7 +75,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(set(ss), {F.SID_HOME, F.SID_BG})
         for x in ss.values():
             self.assertEqual(set(x), {"session", "loaded", "expected", "diffs", "mcp", "bundled",
-                                      "not_compared", "tree", "reloaded_at", "invoked",
+                                      "not_compared", "leaves", "plugins", "reloaded_at",
+                                      "invoked",
                                       "agents", "builtin_agents"})
             self.assertIsNone(x["reloaded_at"])        # no /reload-plugins in fixtures
             for diff in x["diffs"]:
@@ -90,7 +92,7 @@ class CliTest(unittest.TestCase):
     def test_sessions_text(self):
         code, text = run(["sessions"])
         self.assertEqual(code, 0)
-        self.assertIn("hpcjudge-deploy-systemtest-prep", text)
+        self.assertIn("hubstore-deploy-systemtest-prep", text)
         self.assertNotIn("dd3e603b", text)   # names, not ids
         self.assertIn("pending +2 -1", text)
 
@@ -107,7 +109,7 @@ class CliTest(unittest.TestCase):
 
     def test_explain_values_json_spelling(self):
         # layer values print as true/false, not Python's True/False
-        code, text = run(["explain", "frontend-design", "--dir", self.server])
+        _code, text = run(["explain", "frontend-design", "--dir", self.server])
         self.assertNotRegex(text, r"\b(True|False)\b")
         self.assertRegex(text, r"\n    user +true ")
         self.assertRegex(text, r"\n  > local +false ")
@@ -143,20 +145,20 @@ class CliTest(unittest.TestCase):
     def test_bin_script(self):
         env = dict(os.environ, **self.fx.env())
         r = subprocess.run([os.path.join(ROOT, "bin", "cck"), "overview", "--json",
-                            "--dir", self.server], env=env, capture_output=True,
+                            "--dir", self.server], env=env, capture_output=True, check=False,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("states", json.loads(r.stdout))
         r = subprocess.run([sys.executable, "-m", "cck", "explain", "superpowers",
                             "--dir", self.server], env=env, cwd=ROOT,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, check=False, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("superpowers", r.stdout)
 
     def test_no_args_without_tty(self):
         env = dict(os.environ, **self.fx.env())
         r = subprocess.run([os.path.join(ROOT, "bin", "cck")], env=env, capture_output=True,
-                           text=True, timeout=60, stdin=subprocess.DEVNULL)
+                           check=False, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs a terminal", r.stderr)
 
@@ -366,7 +368,7 @@ class CliTreeTest(Base):
         # MCP state, worded as in the TUI description bar
         self.assertEqual(block[0], "  MCP: none pending or failed.")
         self.assertEqual(block[1], "  NEEDS ATTENTION (4)")
-        j = next(k for k, ln in enumerate(lines) if ln.startswith("hpcjudge-deploy"))
+        j = next(k for k, ln in enumerate(lines) if ln.startswith("hubstore-deploy"))
         self.assertTrue(lines[j + 1].startswith("  MCP"), lines[j + 1])
         self.assertIn("  Plugins  5/7 loaded  +2", block)
         self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1", block)
@@ -375,8 +377,8 @@ class CliTreeTest(Base):
 
 
 # CLI text output passes third-party fields through clean()
-EVIL = "evil\x1b]0;PWNED\x07\x1b[2J\x9b31m‮"
-BAD = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‮]")
+EVIL = "evil\x1b]0;PWNED\x07\x1b[2J\x9b31m\u202e"
+BAD = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202e]")
 
 
 class CliCleanTest(Base):

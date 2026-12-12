@@ -4,16 +4,17 @@ session (a remote-control session: test_remote). The first four lines at
 path row, search), and each action key on the new rows."""
 
 import os
-import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, each_row, goto, goto_node, select_item  # noqa: E402
-from cck import model as M  # noqa: E402
-from cck import resolve, tui  # noqa: E402
+import fixtures as F
+from helpers import Base, each_row, goto, select_item
+
+from cck import inventory, resolve, sources, tui
+from cck import model as M
 
 H = 30
 
@@ -47,17 +48,17 @@ class FirstLinesTest(Base):
                 self.assertNotRegex(line, r"\bunk\b")
             # line 1: kind, name, folder (the folder left out if it would be
             # cut), "/ search" at the right edge
-            self.assertRegex(r[1], r"^ Project · hpc-arena-server( · ~/service/hpc-arena-"
+            self.assertRegex(r[1], r"^ Project · hub-store-server( · ~/service/hub-store-"
                                    r"server)? +/ search$")
             if w == 120:
-                self.assertIn("~/service/hpc-arena-server", r[1])
+                self.assertIn("~/service/hub-store-server", r[1])
             # line 2: used of max at start, a bar, the percent
             self.assertRegex(r[2], r"^ 7\.6k of 400k at start  [█▏▎▍▌▋▊▉]*░+ +2%")
             # line 3: the point; "! " only when something needs doing
             # what needs doing, in words (not "1 to check")
             self.assertTrue(r[3].startswith(" ! check: 1 plugin not installed"), r[3])
             # line 4: the column names; the note column only when wide
-            self.assertRegex(r[4], r"^   name +state +\u25bctokens")
+            self.assertRegex(r[4], r"^    name +state +\u25bctokens")
             self.assertEqual("note" in r[4], w == 120, r[4])
 
     def test_session_80_and_120(self):
@@ -67,14 +68,14 @@ class FirstLinesTest(Base):
             for line in r[1:5]:
                 self.assertNotIn("…", line, (w, line))
                 self.assertNotRegex(line, r"\bunk\b")
-            self.assertRegex(r[1], r"^ Session · ubuntu-77 · ~ +/ search$")
+            self.assertRegex(r[1], r"^ Session · ubuntu-77 · ~( · Claude Code [0-9.]+)? +/ search$")
             # no reply in this fixture session: the reason instead of a number
             self.assertTrue(r[2].startswith(" tokens now: not recorded"), r[2])
             self.assertEqual(r[3].rstrip(), {
                 80: " ! restart: adds 2 skills, drops 1 skill; 1 to check",
                 120: " ! restart needed: adds 2 skills, drops 1 skill; check: 1 plugin not "
                      "installed"}[w])
-            self.assertRegex(r[4], r"^   name +state +\u25bctokens")
+            self.assertRegex(r[4], r"^    name +state +\u25bctokens")
             # the warn color only on the "!" line
             lines = app.render(H, w)
             spans = app.styles(lines, H, w)
@@ -186,7 +187,7 @@ class NavigationTest(Base):
 
     def test_up_down_skip_the_path_row(self):
         a = self.app
-        goto(a, "Plugins")
+        goto(a, "Skills")
         a.handle_key("enter")
         self.assertEqual(a.right_sel, 1)
         a.handle_key("up")
@@ -208,7 +209,7 @@ class ActionKeysTest(Base):
         app = self.session_app()
         goto(app, "Skills", "superpowers")
         self.assertIn("o off", app.keys_text(120))
-        st = app.selected_plugin_state()
+        st = app.selected_row()["node"].target
         self.assertEqual(st.plugin.id, F.SUPERPOWERS)
         app.handle_key("O")                        # asks where
         self.assertIsNotNone(app.overlay)
@@ -218,9 +219,10 @@ class ActionKeysTest(Base):
 
     def test_o_on_a_plugin_row_in_a_session(self):
         app = self.session_app()
-        goto(app, "Plugins", "superpowers")
+        goto(app, "Skills", "superpowers")     # the plugin's row (no Plugins group)
         calls = len(self.fx.argv_calls())
         app.handle_key("o")
+        app.handle_key("y")
         self.changed()
         new = [c["argv"][:2] for c in self.fx.argv_calls()[calls:]]
         self.assertEqual(new[0], ["plugin", "disable"])
@@ -244,7 +246,7 @@ class ActionKeysTest(Base):
     def test_t_in_the_right_pane_of_a_session(self):
         app = self.session_app()
         goto(app, "Skills")
-        self.assertIn("t tmux", app.keys_text(120))
+        self.assertIn("t go to pane", app.keys_text(120))
         app.handle_key("t")
         self.assertIsNotNone(app.overlay)
         self.assertIn("0:@0.%0", "\n".join(app.overlay[1]))
@@ -269,7 +271,7 @@ class ActionKeysTest(Base):
         # runs it); the keys line says so.
         from unittest import mock
         with mock.patch.object(tui.Loader, "context_start",
-                               lambda self, d: tui.NOT_TRUSTED):
+                               lambda self, d, model=None: tui.NOT_TRUSTED):
             app = tui.App(self.home, loader=tui.Loader(context=True))
             select_item(app, "project", lambda it: it["project"].path == self.server)
             goto(app, "Skills")
@@ -302,8 +304,8 @@ class ConversationSlotTest(unittest.TestCase):
     def test_a_conversation_group_plugs_in(self):
         # Step 3 adds a session's Conversation group: any group node is
         # drawn, sorted and entered like the others.
-        from cck import model as M
         from cck import inventory as invmod
+        from cck import model as M
         kid = M.Node(key="conversation/messages", name="Messages", kind="part",
                      group="conversation", state="so far", tokens=1200)
         grp = M.Node(key="conversation", name=invmod.GROUP_NAME["conversation"],
@@ -313,7 +315,7 @@ class ConversationSlotTest(unittest.TestCase):
                        state="3 on")
         inv = M.Inventory(mode="session", dir="/x", name="s", nodes=[grp, other])
         rows, _ = tui.inv_rows(inv, [], 80)
-        self.assertTrue(rows[0]["text"].startswith("▸  Conversation (1)"), rows[0]["text"])
+        self.assertTrue(rows[0]["text"].startswith("▸   Conversation (1)"), rows[0]["text"])
         rows, _ = tui.inv_rows(inv, ["conversation"], 80)
         self.assertTrue(rows[0]["text"].startswith("‹ Conversation"), rows[0]["text"])
         self.assertIn("Messages", rows[1]["text"])
@@ -321,3 +323,84 @@ class ConversationSlotTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RelistingMcpTest(unittest.TestCase):
+    """After a restart the session's MCP record is the old process's: an MCP
+    server turned off is not "still loaded: restart"."""
+
+    def test_no_restart_claim(self):
+        row = ("ctx", "user settings", "ok", "loaded")
+        n = inventory.Node(key="mcp/ctx", name="ctx", kind="server", group="mcp")
+        inventory._mcp_state(n, row, None, True, True, "session", relisting=False)
+        self.assertIn("still loaded: restart", n.state)
+        n = inventory.Node(key="mcp/ctx", name="ctx", kind="server", group="mcp")
+        inventory._mcp_state(n, row, None, True, True, "session", relisting=True)
+        self.assertEqual(n.state, "off here, " + inventory.RELISTING_STATE)
+        self.assertFalse(n.attention)
+
+
+class UpdateKeyTest(Base):
+    def session_app(self, sid=F.SID_HOME):
+        app = tui.App(self.home)
+        select_item(app, "session", lambda it: it["session"].session_id == sid)
+        return app
+
+    def test_u_asks_then_updates_in_the_background(self):
+        app = self.session_app()
+        goto(app, "Skills", "superpowers")
+        app.handle_key("u")
+        self.assertIsNotNone(app.overlay)
+        text = " ".join(app.overlay[1])
+        self.assertIn("claude plugin update " + F.SUPERPOWERS, text)
+        self.assertIn("claude plugin marketplace update " + F.MKT, text)
+        with mock.patch.object(sources, "update_plugin",
+                               return_value=(True, "updated to 7.1.0")) as run:
+            app.handle_key("y")
+            app._update[0].join(5)
+            app._update_done()
+        self.assertEqual(run.call_args[0][:2], (F.SUPERPOWERS, F.MKT))
+        self.assertIn("updated " + F.SUPERPOWERS, app.status)
+        self.assertIsNone(app._update)
+
+    def test_any_other_key_cancels(self):
+        app = self.session_app()
+        goto(app, "Skills", "superpowers")
+        app.handle_key("u")
+        with mock.patch.object(sources, "update_plugin") as run:
+            app.handle_key("n")
+        run.assert_not_called()
+        self.assertEqual(app.status, "nothing changed")
+
+    def test_u_needs_a_plugin(self):
+        app = self.session_app()
+        goto(app, "Skills")
+        app.handle_key("u")
+        self.assertIsNone(app.overlay)
+        self.assertIn("select a plugin", app.status)
+
+
+class UpdatePluginTest(unittest.TestCase):
+    def test_refreshes_the_catalog_first_and_never_says_yes(self):
+        calls = []
+
+        def fake(args, cwd, timeout, what):
+            calls.append(args[1:])
+            return True, "ok"
+        with mock.patch.object(sources, "_run_change", side_effect=fake):
+            self.assertEqual(sources.update_plugin("a@m", "m", "user"), (True, "ok"))
+        self.assertEqual(calls, [["plugin", "marketplace", "update", "m"],
+                                 ["plugin", "update", "a@m", "--json", "--scope", "user"]])
+        self.assertFalse(any("-y" in c or "--yes" in c for c in calls))
+
+    def test_stops_when_the_catalog_fails(self):
+        with mock.patch.object(sources, "_run_change", return_value=(False, "offline")) as r:
+            ok, msg = sources.update_plugin("a@m", "m")
+        self.assertFalse(ok)
+        self.assertIn("offline", msg)
+        self.assertEqual(r.call_count, 1)
+
+    def test_rejects_odd_arguments(self):
+        for bad in (("a b", "m", None), ("a@m", "-x", None), ("a@m", "m", "managed")):
+            with self.assertRaises(ValueError):
+                sources.update_plugin(*bad)

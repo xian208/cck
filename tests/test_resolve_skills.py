@@ -9,10 +9,11 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import Base, ResolveTestBase, explained, goto, run, select_item  # noqa: E402
-from cck import cli, resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import Base, ResolveTestBase, explained, goto, run, select_item
+
+from cck import model as M
+from cck import resolve, sources, tui
 
 
 class ExpectedTest(ResolveTestBase):
@@ -43,7 +44,7 @@ class ExpectedTest(ResolveTestBase):
             json.dump({"skillOverrides": {"superpowers:brainstorming": "off",
                                           "writing-plans": "user-invocable-only"}}, f)
         self.before = self.fx.snapshot()
-        exp, on, off = self.names("server")
+        exp, on, _off = self.names("server")
         self.assertTrue({"superpowers:brainstorming", "superpowers:writing-plans"} <= on)
         s = {x.name: x for x in exp.skills}["superpowers:brainstorming"]
         self.assertIsNone(s.override)
@@ -64,7 +65,7 @@ class ExpectedTest(ResolveTestBase):
         with open(path, "w") as f:
             json.dump({"skillOverrides": {"vercel-react-best-practices": "off"}}, f)
         self.before = self.fx.snapshot()
-        _, on, off = self.names("server")
+        _, _on, off = self.names("server")
         self.assertIn("vercel-react-best-practices", off)
 
     def test_synced_skill_keyed_by_bare_name(self):
@@ -74,7 +75,7 @@ class ExpectedTest(ResolveTestBase):
             json.dump({"skillOverrides": {"docs": "off",
                                           "anthropic-skills:pdf": "off"}}, f)
         self.before = self.fx.snapshot()
-        exp, on, off = self.names("server")
+        _exp, on, off = self.names("server")
         self.assertIn("anthropic-skills:docs", off)   # bare name hits
         self.assertIn("anthropic-skills:pdf", on)     # prefixed key does not
         ex = resolve.explain("anthropic-skills:docs", self.proj("server"))
@@ -140,12 +141,6 @@ class OverrideNotesTest(Base):
         ex = resolve.explain("learning-kit:hint-ladder", self.server)
         self.assertNotIn("not tested", ex.summary)
 
-    def test_skill_row_shows_ignored(self):
-        st = {s.plugin.id: s for s in resolve.plugin_states(self.server)}[F.SUPERPOWERS]
-        wp = {s.name: s for s in st.skills}["superpowers:writing-plans"]
-        self.assertEqual(wp.override_ignored, "off")
-        self.assertIn("(ignored off)", tui.skill_row_text(wp, 77, "user"))
-
 
 # plugin override note only with an entry; no "turn off" when off
 class PluginOverrideNoteTest(Base):
@@ -169,28 +164,6 @@ class PluginOverrideNoteTest(Base):
         self.assertNotIn("Turn the plugin off instead", ex.summary)
         ex = resolve.explain("superpowers:writing-plans", self.server)   # on, entry set
         self.assertIn("Turn the plugin off instead", ex.summary)
-
-
-# user, account and bundled skills show their overrides
-class GroupOverridesTest(Base):
-    def test_groups_carry_overrides_per_directory(self):
-        self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
-                            skillOverrides={"vercel-react-best-practices": "off"})
-        self.changed()
-        user, _, _, _, synced, bundled = resolve.extra_skill_groups(None, self.server)
-        self.assertEqual(user[0].override, "off")
-        self.assertEqual({s.name: s.override for s in synced}["anthropic-skills:pdf"],
-                         "name-only")
-        self.assertEqual({s.name: s.override for s in bundled}["simplify"], "off")
-        user, _, _, _, _, bundled = resolve.extra_skill_groups(None, self.runner)
-        self.assertIsNone(user[0].override)
-        self.assertIsNone({s.name: s.override for s in bundled}["simplify"])
-        loader = tui.Loader()
-        a = loader.groups(None, self.server)
-        b = loader.groups(None, self.runner)
-        self.assertIsNot(a, b)
-        self.assertIs(loader.groups(None, self.server), a)
-        self.assertIn("off", tui.skill_row_text(a[0][0], 53, M.LAYER_SKILLS))
 
 
 BUILTIN_DETAILS = {
@@ -294,19 +267,6 @@ class ProjectSkillsAndCommandsTest(Base):
         self.assertEqual(sources.project_skills(self.home), [])
         self.assertEqual(sources.project_commands(self.home), [])
         self.assertEqual(sources.project_skills(self.runner), [])
-
-    def test_session_has_no_question_or_not_compared_row(self):
-        d = self.detail(F.SID_BG)
-        names = ("proj-deploy", "deploy-arena", "my-cmd")
-        self.assertFalse([x for x in d.diffs if x.name in names], d.diffs)
-        self.assertFalse([x for x in d.not_compared if x.name in names], d.not_compared)
-        rows = {r["name"]: r for r in tui.session_rows(d, 120) if r["kind"] == "sskill"}
-        self.assertIn("./skills", rows["proj-deploy"]["text"])
-        self.assertIn("./cmds", rows["deploy-arena"]["text"])
-        self.assertIn("~/cmds", rows["my-cmd"]["text"])
-        narrow = {r["name"]: r for r in tui.session_rows(d, 48) if r["kind"] == "sskill"}
-        self.assertIn("pskl", narrow["proj-deploy"]["text"])
-        self.assertIn("and loaded", rows["proj-deploy"]["reason"])
 
     def test_expected_but_not_loaded_is_plus(self):
         F._write_jsonl(self.fx.transcript(self.server, F.SID_BG), [
@@ -427,25 +387,6 @@ class ShadowedNameTest(Base):
         self.assertNotIn("Shadowed", app.detail_text(400))
         self.assertIn("Shadowed: a user skill of the same name takes precedence",
                       explained(app))
-
-    def test_shadowed_with_an_override(self):
-        # skillOverrides "on" does not make a shadowed command load: the CLI
-        # gives both, the TUI row says shadowed rather than "on".
-        self.write_settings(os.path.join(self.server, ".claude", "settings.local.json"),
-                            skillOverrides={"dup": "on"})
-        self.changed()
-        groups = resolve.extra_skill_groups(None, self.server)
-        cmd = [s for s in groups[resolve.GROUP_SOURCES.index(M.LAYER_USER_COMMANDS)]
-               if s.name == "dup"][0]
-        self.assertEqual(resolve.skill_label_parts(cmd),
-                         [(resolve.LABEL_OVERRIDE, "on"),
-                          (resolve.LABEL_SHADOWED, M.LAYER_SKILLS)])
-        self.assertEqual(cli._skill_label(cmd), "dup (on) (shadowed by user skill)")
-        self.assertIn("shadowed", tui.skill_row_text(cmd, 100))
-        self.assertNotIn(" on ", tui.skill_row_text(cmd, 100))
-        # a hiding override still shows (the skill is off either way)
-        cmd.override = "off"
-        self.assertIn(" off ", tui.skill_row_text(cmd, 100))
 
 
 if __name__ == "__main__":

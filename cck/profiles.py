@@ -1,22 +1,6 @@
-"""Settings profiles (round 3, Task 5).
-
-A profile is a small settings fragment kept in
-~/.config/cck/profiles/<name>.json with only these keys:
-  enabledPlugins   {plugin id: true | false}
-  permissions      {"deny": [rule, ...]}
-  env              {NAME: string}
-The file is itself a valid Claude Code settings file, so it can be passed to
-`claude remote-control --settings <file>` as is (command_line).
-
-apply() merges a profile into a project's .claude/settings.local.json, only
-after the caller showed plan()'s diff and the user pressed y. The write is
-guarded the same way as mcpswitch's edit of ~/.claude.json: a backup of the
-bytes read in ~/.cache/cck/backup/, a temp file in the same folder then
-os.replace, a size/mtime/inode check just before the replace (read again and
-retry once when the file changed, else give up), and a read-back. Keys the
-profile does not name are kept as they are; deny rules are added, never
-removed.
-"""
+"""Settings profiles (~/.config/cck/profiles/<name>.json: a settings file with
+only enabledPlugins, permissions.deny and env), and the guarded writes of a
+project's .claude/settings.local.json (apply, set_skill_overrides)."""
 
 import copy
 import hashlib
@@ -24,7 +8,6 @@ import json
 import os
 import re
 import shlex
-import stat
 
 from . import mcpswitch, remote, sources
 
@@ -32,6 +15,9 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEYS = ("enabledPlugins", "permissions", "env")
 SUGGESTED = "remote-control"          # the name of the profile cck suggests
 SUGGESTED_ARTIFACTS = "no-artifacts"   # the one that denies claude-artifacts
+# The keys holding {name: value}: (value type, error).
+MAPS = {"enabledPlugins": (bool, "enabledPlugins must map plugin ids to true or false"),
+        "env": (str, "env must map names to strings")}
 
 
 class ProfileError(Exception):
@@ -49,9 +35,7 @@ def profile_path(name):
 
 
 def validate(data):
-    """data checked and cleaned: only KEYS, enabledPlugins booleans,
-    permissions with only a list of deny strings, env strings. Raises
-    ProfileError saying what is wrong."""
+    """data checked and cleaned; raises ProfileError saying what is wrong."""
     if not isinstance(data, dict):
         raise ProfileError("a profile is a JSON object")
     extra = sorted(set(data) - set(KEYS))
@@ -59,36 +43,30 @@ def validate(data):
         raise ProfileError("a profile may hold only enabledPlugins, permissions.deny and "
                            "env; it has %s" % ", ".join(extra))
     out = {}
-    if "enabledPlugins" in data:
-        ep = data["enabledPlugins"]
-        if not isinstance(ep, dict) or not all(isinstance(k, str) and isinstance(v, bool)
-                                               for k, v in ep.items()):
-            raise ProfileError("enabledPlugins must map plugin ids to true or false")
-        out["enabledPlugins"] = dict(ep)
-    if "permissions" in data:
-        p = data["permissions"]
-        if not isinstance(p, dict) or set(p) - {"deny"}:
+    for key in (k for k in KEYS if k in data):
+        v = data[key]
+        if key in MAPS:
+            kind, error = MAPS[key]
+            if not isinstance(v, dict) or not all(isinstance(k, str) and isinstance(x, kind)
+                                                  for k, x in v.items()):
+                raise ProfileError(error)
+            out[key] = dict(v)
+            continue
+        if not isinstance(v, dict) or set(v) - {"deny"}:
             raise ProfileError("permissions may hold only deny")
-        deny = p.get("deny", [])
+        deny = v.get("deny", [])
         if not isinstance(deny, list) or not all(isinstance(x, str) and x for x in deny):
             raise ProfileError("permissions.deny must be a list of rules")
-        out["permissions"] = {"deny": list(dict.fromkeys(deny))}
-    if "env" in data:
-        env = data["env"]
-        if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str)
-                                                for k, v in env.items()):
-            raise ProfileError("env must map names to strings")
-        out["env"] = dict(env)
+        out[key] = {"deny": list(dict.fromkeys(deny))}
     return out
 
 
 def list_profiles():
     try:
-        names = sorted(n[:-5] for n in os.listdir(profiles_dir())
-                       if n.endswith(".json") and NAME_RE.match(n[:-5]))
+        return sorted(n[:-5] for n in os.listdir(profiles_dir())
+                      if n.endswith(".json") and NAME_RE.match(n[:-5]))
     except OSError:
         return []
-    return names
 
 
 def load(name):
@@ -103,8 +81,7 @@ def _text(data):
 
 
 def differs(name, data):
-    """Is there a saved profile name whose file is not what save(name,
-    data) would write (so saving would replace something)?"""
+    """Would save(name, data) replace a different saved profile?"""
     try:
         with open(profile_path(name), "rb") as f:
             return f.read() != _text(data).encode("utf-8")
@@ -115,22 +92,18 @@ def differs(name, data):
 
 
 def save(name, data):
-    """Write a profile (temp file + rename). Returns (path, backup): when a
-    different profile of that name was there, its bytes are copied to
-    ~/.cache/cck/backup/ first and backup is that copy, else None. The
-    same profile again writes nothing."""
+    """Write a profile. Returns (path, backup of the one it replaced | None)."""
     path = profile_path(name)
     text = _text(data).encode("utf-8")
-    backup = None
     try:
         with open(path, "rb") as f:
             old = f.read(sources.MAX_FILE_BYTES + 1)
     except FileNotFoundError:
         old = None
     if old == text:
-        return path, None   # already saved as is
-    if old is not None:
-        backup = mcpswitch._backup(old, prefix="profile.%s.json." % name)
+        return path, None
+    backup = mcpswitch._backup(old, prefix="profile.%s.json." % name) if old is not None \
+        else None
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     tmp = "%s.cck-%d.tmp" % (path, os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -139,18 +112,13 @@ def save(name, data):
             f.write(text)
         os.replace(tmp, path)
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        mcpswitch._remove(tmp)
         raise
     return path, backup
 
 
 def suggest(entry, allowed=None, artifacts=False, tools=True):
-    """The profile cck suggests for a remote-control measurement: deny the
-    claude-code-remote tools remote-control did not pre-approve (tools),
-    and with artifacts the whole claude-artifacts server."""
+    """The profile that denies the tools not pre-approved and/or claude-artifacts."""
     deny = []
     if tools and isinstance(entry, dict):
         deny += ["mcp__%s__%s" % (remote.REMOTE_SERVER, t)
@@ -161,8 +129,7 @@ def suggest(entry, allowed=None, artifacts=False, tools=True):
 
 
 def command_line(name, home=None):
-    """The remote-control command that uses a saved profile (with home:
-    the path written with ~ when it is under it)."""
+    """The remote-control command using a saved profile (~ for home)."""
     path = profile_path(name)
     if home and path.startswith(home.rstrip("/") + "/"):
         path = "~/" + shlex.quote(path[len(home.rstrip("/")) + 1:])
@@ -174,11 +141,9 @@ def command_line(name, home=None):
 # ---------------------------------------------------------------- merging
 
 def merge(settings, profile):
-    """settings (a dict) with the profile merged in (a new dict): plugin and
-    env keys set, deny rules added at the end when missing. Raises
-    ProfileError when a key the profile touches has an unexpected type."""
+    """A copy of settings with the profile merged in (deny rules added)."""
     out = copy.deepcopy(settings)
-    for key in ("enabledPlugins", "env"):
+    for key in MAPS:
         if key in profile:
             cur = out.setdefault(key, {})
             if not isinstance(cur, dict):
@@ -196,13 +161,15 @@ def merge(settings, profile):
     return out
 
 
+def _get(d, key, kind):
+    return d.get(key) if isinstance(d.get(key), kind) else kind()
+
+
 def diff_lines(old, new):
-    """What merge changed, one English line each ("add ...", "change ...").
-    env values are not repeated (they may be secrets): only their names."""
+    """What merge changed, one line each (env values may be secrets: not shown)."""
     lines = []
-    for key in ("enabledPlugins", "env"):
-        a = old.get(key) if isinstance(old.get(key), dict) else {}
-        b = new.get(key) if isinstance(new.get(key), dict) else {}
+    for key in MAPS:
+        a, b = _get(old, key, dict), _get(new, key, dict)
         for k in sorted(b):
             if k not in a:
                 lines.append("add    %s.%s = %s" % (key, k, json.dumps(b[k]) if
@@ -210,16 +177,18 @@ def diff_lines(old, new):
             elif a[k] != b[k]:
                 lines.append("change %s.%s: %s" % (key, k, "%s -> %s" % (
                     json.dumps(a[k]), json.dumps(b[k])) if key != "env" else "new value"))
-    pa = old.get("permissions") if isinstance(old.get("permissions"), dict) else {}
-    pb = new.get("permissions") if isinstance(new.get("permissions"), dict) else {}
-    da = pa.get("deny") if isinstance(pa.get("deny"), list) else []
-    for r in pb.get("deny") or []:
-        if r not in da:
-            lines.append("add    permissions.deny: %s" % r)
+    da = _get(_get(old, "permissions", dict), "deny", list)
+    lines += ["add    permissions.deny: %s" % r
+              for r in _get(new, "permissions", dict).get("deny") or [] if r not in da]
     return lines
 
 
 def settings_path(d):
+    """d's settings.local.json; in a subfolder or worktree of a repository whose
+    own one exists, that one (Claude Code reads both, and it wins)."""
+    root = sources.root_local_settings(d)
+    if root is not None and os.path.lexists(root):
+        return root
     return os.path.join(os.path.abspath(d), ".claude", "settings.local.json")
 
 
@@ -240,9 +209,15 @@ def _read_settings(path):
     return raw, st, data
 
 
+def _check_folder(d):
+    """cck never creates the project folder itself, only its .claude/."""
+    if not os.path.isdir(d):
+        raise ProfileError("the folder %s does not exist; cck changes nothing" %
+                           os.path.abspath(d))
+
+
 def plan(d, profile):
-    """What apply(d, profile) would change: {"path", "exists", "lines"
-    (diff_lines), "error"}. Reads only."""
+    """What apply(d, profile) would change. Reads only."""
     path = settings_path(d)
     try:
         profile = validate(profile)
@@ -254,12 +229,43 @@ def plan(d, profile):
     return {"path": path, "exists": st is not None, "lines": lines, "error": None}
 
 
-def _check_folder(d):
-    """Raises ProfileError unless d is an existing folder (cck never creates
-    the project folder itself, only its .claude/)."""
-    if not os.path.isdir(d):
-        raise ProfileError("the folder %s does not exist; cck changes nothing" %
-                           os.path.abspath(d))
+def apply(d, profile, _before_replace=None):
+    """Merge profile into d/.claude/settings.local.json (after the user's y)."""
+    try:
+        profile = validate(profile)
+    except ProfileError as e:
+        return _fail(settings_path(d), str(e))
+
+    def edit(data):
+        new = merge(data, profile)
+        return new, diff_lines(data, new)
+    return write_local_settings(d, edit, _before_replace)
+
+
+def skill_override_line(key, value):
+    """What set_skill_overrides changes for one key, in words."""
+    if value is None:
+        return "remove skillOverrides.%s" % key
+    return "set    skillOverrides.%s = %s" % (key, json.dumps(value))
+
+
+def set_skill_overrides(d, changes, _before_replace=None):
+    """Set ("off" | "on") or remove (None) skillOverrides keys (after y)."""
+    def edit(data):
+        cur = data.get("skillOverrides", {})
+        if not isinstance(cur, dict):
+            raise ProfileError("skillOverrides in the settings file is not an object")
+        new_map, lines = dict(cur), []
+        for key, value in changes.items():
+            if value is None and key in new_map:
+                del new_map[key]
+            elif value is None or new_map.get(key) == value:
+                continue
+            else:
+                new_map[key] = value
+            lines.append(skill_override_line(key, value))
+        return (dict(copy.deepcopy(data), skillOverrides=new_map) if lines else data), lines
+    return write_local_settings(d, edit, _before_replace)
 
 
 def _backup_prefix(d):
@@ -267,14 +273,12 @@ def _backup_prefix(d):
         os.path.abspath(d).encode("utf-8", "replace")).hexdigest()[:12]
 
 
-def apply(d, profile, _before_replace=None):
-    """Merge profile into d/.claude/settings.local.json. Returns {"ok",
-    "changed", "message", "backup", "path", "lines"}. Call only after the
-    user confirmed plan()'s lines with y."""
+def write_local_settings(d, edit, _before_replace=None):
+    """The guarded write of d/.claude/settings.local.json: edit(data) -> (new
+    data, lines) runs on each fresh read; no lines: nothing to write."""
     path = settings_path(d)
     claude = os.path.dirname(path)
     try:
-        profile = validate(profile)
         _check_folder(d)
     except ProfileError as e:
         return _fail(path, str(e))
@@ -283,64 +287,19 @@ def apply(d, profile, _before_replace=None):
     for _attempt in (1, 2):
         try:
             raw, st0, data = _read_settings(path)
-            new = merge(data, profile)
+            new, lines = edit(data)
         except ProfileError as e:
             return _fail(path, str(e))
-        lines = diff_lines(data, new)
         if not lines:
             return {"ok": True, "changed": False, "backup": None, "path": path,
                     "lines": [], "message": "already set; nothing written"}
-        try:
-            body = (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        except UnicodeEncodeError:
-            return _fail(path, "%s holds text that cannot be written back as UTF-8 (a lone "
-                         "\\u escape); cck changes nothing" % path)
-        backup = None
-        if raw is not None:
-            try:
-                backup = mcpswitch._backup(raw, prefix=_backup_prefix(d))
-            except OSError as e:
-                return _fail(path, "could not write the backup (%s); nothing written" % e)
-        try:
-            if not os.path.isdir(claude):
-                os.mkdir(claude)
-        except OSError as e:
-            return _fail(path, "could not create %s (%s)" % (claude, e))
-        tmp = "%s.cck-%d.tmp" % (path, os.getpid())
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, stat.S_IMODE(st0.st_mode) if st0 is not None else 0o600)
-            if _before_replace is not None:
-                _before_replace()
-            try:
-                now = os.lstat(path)
-            except FileNotFoundError:
-                now = None
-            same = (now is None and st0 is None) or (
-                now is not None and st0 is not None and mcpswitch._sig(now) == mcpswitch._sig(st0))
-            if not same:
-                os.remove(tmp)
-                continue   # changed meanwhile: read again
-            if st0 is None:
-                try:
-                    os.link(tmp, path)   # fails if it was created meanwhile
-                except FileExistsError:
-                    os.remove(tmp)
-                    continue
-                os.remove(tmp)
-            else:
-                os.replace(tmp, path)
-        except OSError as e:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            return _fail(path, "could not write %s (%s); it was not changed" % (path, e),
-                         backup)
+        backup, err = mcpswitch.write_checked(
+            path, path, raw, st0, json.dumps(new, indent=2, ensure_ascii=False) + "\n",
+            _backup_prefix(d), "cck changes nothing", _before_replace)
+        if err == mcpswitch.CHANGED:
+            continue   # changed meanwhile: read again
+        if err:
+            return _fail(path, err, backup)
         try:
             back = json.loads(mcpswitch._read(path)[0].decode("utf-8"))
         except (OSError, ValueError, mcpswitch.EditError) as e:

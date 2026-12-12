@@ -12,11 +12,25 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import fixtures as F  # noqa: E402
-from helpers import (  # noqa: E402
-    LISTING_AT, LK_SKILLS, Base, ResolveTestBase, explained, run, select_item)
-from cck import resolve, sources, tui  # noqa: E402
-from cck import model as M  # noqa: E402
+import fixtures as F
+from helpers import (
+    LISTING_AT,
+    LK_SKILLS,
+    Base,
+    ResolveTestBase,
+    explained,
+    run,
+    select_item,
+)
+
+from cck import cli, resolve, sources, tui
+from cck import model as M
+
+
+def _badge(d):
+    """(on, off) counts of resolve.project_badge_plugins, or its "settings unk"."""
+    b = resolve.project_badge_plugins(d)
+    return b if isinstance(b, str) else tuple(len(x) for x in b)
 
 
 class SessionTest(ResolveTestBase):
@@ -151,25 +165,12 @@ class GuardTest(Base):
                   encoding="utf-8") as f:
             f.write("{broken")
         self.changed()
-        self.assertEqual(resolve.project_badge(self.server), "settings unk")
-        self.assertEqual(resolve.project_badge(self.runner), "settings unk")
+        self.assertEqual(_badge(self.server), "settings unk")
+        self.assertEqual(_badge(self.runner), "settings unk")
 
 
 # skipped names and reasons come from resolve; no overview per session
 class NotComparedTest(Base):
-    def test_reasons_in_detail_json_and_rows(self):
-        d = self.detail(F.SID_HOME)
-        skipped = {x.name: x.reason for x in d.not_compared}
-        self.assertIn("plugin-authoring", skipped)
-        self.assertIn(F.AUTHORING, skipped["plugin-authoring"])
-        rows = {r["name"]: r for r in tui.session_rows(d, 80) if r["kind"] == "sskill"}
-        self.assertEqual(rows["plugin-authoring"]["reason"], skipped["plugin-authoring"])
-        _, text = run(["sessions", "--json"])
-        data = {x["session"]["session_id"]: x for x in json.loads(text)["sessions"]}
-        self.assertIn("plugin-authoring",
-                      [x["name"] for x in data[F.SID_HOME]["not_compared"]])
-        _, text = run(["sessions"])
-        self.assertIn("not compared: plugin-authoring", text)
 
     def test_session_view_does_not_load_overview(self):
         # Round 4: the session's Plugins group needs the folder's plugin
@@ -237,17 +238,6 @@ class SyncedNotLoadedTest(Base):
         self.changed()
         got = {x.name: x.kind for x in self.detail().diffs}
         self.assertEqual(got.get(LK_SKILLS[1]), M.DIFF_ADD)
-
-    def test_cli_and_tui(self):
-        self.installed_at(self.lk, LISTING_AT - 30 * 86400)
-        _, text = run(["sessions"])
-        self.assertIn("not compared: " + ", ".join(LK_SKILLS), text)
-        self.assertNotIn("+ 2 skills: " + ", ".join(LK_SKILLS), text)
-        rows = tui.session_rows(self.detail(), 120)
-        row = [r for r in rows if r.get("name") == LK_SKILLS[0]][0]
-        self.assertEqual(row["kind"], "sskill")
-        self.assertIn("not counted as pending", row["text"] + str(row.get("reason", "")))
-        self.assertNotIn("and loaded", str(row.get("reason", "")))
 
 
 # the "did not load either" branch of _deferred_plugins
@@ -359,8 +349,7 @@ class ReloadPluginsTest(Base):
 
     def append(self, path, records):
         with open(path, "a", encoding="utf-8") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in records)
         self.changed()
 
     def home_transcript(self):
@@ -418,8 +407,7 @@ class ReloadPluginsTest(Base):
         with open(t, encoding="utf-8") as f:
             lines = f.read().splitlines()
         with open(t, "w", encoding="utf-8") as f:
-            for r in _reload_records(self.home, F.SID_HOME, "2026-12-01T09:00:00.000Z"):
-                f.write(json.dumps(r) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in _reload_records(self.home, F.SID_HOME, "2026-12-01T09:00:00.000Z"))
             f.write("\n".join(lines) + "\n")
         self.changed()
         d = next(x for x in resolve.session_details() if x.session.session_id == F.SID_HOME)
@@ -457,7 +445,7 @@ class VersionBehindTest(Base):
         rows = [x for x in app.items if x["kind"] == "session"]
         self.assertTrue(rows and all(x["attention"] for x in rows))   # all behind
         for x in rows:
-            self.assertIn(" !", tui.left_text(x, tui.LEFT_NARROW, self.home, False))
+            self.assertIn(" !", tui.left_text(x, 24, self.home, False))
         select_item(app, "session", lambda it: it["session"].session_id == F.SID_BG)
         text = app.detail_text(400)
         self.assertIn("old version %s (%s installed)" % (F.CC_VERSION, NEW_VERSION), text)
@@ -494,7 +482,7 @@ class DescriptionPrecedenceTest(unittest.TestCase):
             M.Skill(name="u", short="u", source=M.LAYER_SKILLS, description="from SKILL.md")])
         det = M.SessionDetail(session=sess, loaded=[], expected=exp, diffs=[
             M.SkillDiff("u", "+", M.LAYER_SKILLS, "appears after reload: x", "not yet")])
-        leaf = [x for x in resolve._leaves(resolve.session_tree(det)) if x.title == "u"][0]
+        leaf = [x for x in resolve.session_tree(det) if x.title == "u"][0]
         self.assertEqual(leaf.description, "from SKILL.md")
         self.assertEqual((leaf.diff, leaf.act, leaf.exp, leaf.status),
                          ("+", "no", "yes", "not yet"))
@@ -502,44 +490,54 @@ class DescriptionPrecedenceTest(unittest.TestCase):
 
 class TreeTest(Base):
     def tree(self, sid):
-        return self.detail(sid).tree
+        return self.detail(sid).leaves
 
     def test_groups_and_order(self):
-        tree = self.tree(F.SID_HOME)
-        self.assertEqual([n.key for n in tree], [
-            "group:attention", "group:bundled", "group:plugins", "group:yours",
-            "group:other"])
-        att = tree[0]
-        self.assertEqual([x.diff for x in att.children], ["+", "+", "-", "n/c"])
-        self.assertEqual(att.title, "NEEDS ATTENTION (4)")
-        self.assertTrue(tree[1].title.startswith("Bundled with Claude Code " + F.CC_VERSION))
-        plugins = {n.title: n for n in tree[2].children}
-        lk = plugins["learning-kit"]
-        self.assertEqual((lk.kind, lk.mark, lk.src, lk.loaded, lk.expected),
-                         ("plugin", M.MARK_READONLY, M.LAYER_ACCOUNT, 1, 2))
-        self.assertIn("anthropic-skills", plugins)   # account-synced skills
-        self.assertEqual(tree[3].children[0].kind, "dir")
-        self.assertEqual(tree[3].children[0].title,
-                         os.path.join(self.home, ".claude", "skills"))
-        # the same leaf objects under NEEDS ATTENTION and their group
-        self.assertIn(lk.children[0], att.children)
+        d = self.detail(F.SID_HOME)
+        tree = d.leaves
+        groups = list(dict.fromkeys(resolve.leaf_group(x) for x in tree))
+        self.assertEqual(groups, ["bundled", "plugins", "yours", "other"])
+        att = [x for x in tree if x.diff]
+        self.assertEqual(sorted(x.diff for x in att), sorted(["+", "+", "-", "n/c"]))
+        bundled = [x for x in tree if x.owner == "bundled"]
+        self.assertTrue(bundled[0].owner_title.startswith(
+            "Bundled with Claude Code " + F.CC_VERSION))
+        lk = [x for x in tree if x.owner_title == "learning-kit"]
+        self.assertEqual({x.plugin for x in lk}, {F.LEARNING_KIT})
+        self.assertEqual(d.plugins[F.LEARNING_KIT]["mark"], M.MARK_READONLY)
+        self.assertEqual(d.plugins[F.LEARNING_KIT]["src"], M.LAYER_ACCOUNT)
+        self.assertEqual(resolve.count_text(lk), "1/2")
+        self.assertIn("anthropic-skills", {x.owner_title for x in tree})   # account-synced
+        yours = [x for x in tree if resolve.leaf_group(x) == "yours"]
+        self.assertEqual(yours[0].owner, "dir:" + M.LAYER_SKILLS)
+        self.assertEqual(yours[0].owner_title, os.path.join(self.home, ".claude", "skills"))
+        # within an owner, what needs attention comes first
+        self.assertEqual(lk[0].diff, "+")
+        # cck sessions: NEEDS ATTENTION, then the groups with their counts
+        _, text = run(["sessions"])
+        self.assertIn("  NEEDS ATTENTION (4)\n", text)
+        self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1\n", text)
+        self.assertIn("  Source not found  1/1 loaded  n/c1\n", text)
 
     def test_no_attention_group_without_differences(self):
         tree = self.tree(F.SID_BG)
         F._write_jsonl(self.fx.transcript(self.server, F.SID_BG), [F._skill_listing(
-            [x.title for x in resolve._leaves(tree) if x.act == "yes" and x.exp == "yes"],
+            [x.title for x in tree if x.act == "yes" and x.exp == "yes"],
             True, self.server, F.SID_BG, 1)])
         self.changed()
         tree = self.tree(F.SID_BG)
-        self.assertNotIn("group:attention", [n.key for n in tree])
-        self.assertEqual(tree[0].key, "group:bundled")   # always shown
+        self.assertFalse([x for x in tree if x.diff and x.diff != "?"])
+        d = self.detail(F.SID_BG)
+        text = "\n".join(cli.tree_lines(d, self.home, 100))
+        self.assertNotIn("NEEDS ATTENTION", text)
+        self.assertTrue(text.startswith("  Bundled with Claude Code"), text)   # always shown
 
     def test_status_codes(self):
-        leaves = {x.title: x for x in resolve._leaves(self.tree(F.SID_BG))}
+        leaves = {x.title: x for x in self.tree(F.SID_BG)}
         fd = leaves["frontend-design:frontend-design"]
         self.assertEqual((fd.diff, fd.src, fd.status), ("-", M.LAYER_LOCAL, "plug off"))
         self.assertEqual(leaves["simplify"].status, "override")
-        for code, _ in resolve.STATUS_TEXT:
+        for code in [v for k, v in vars(resolve).items() if k.startswith("ST_")]:
             self.assertLessEqual(len(code), 8, code)
 
     def test_json_tree_keeps_old_keys(self):
@@ -548,7 +546,12 @@ class TreeTest(Base):
             for key in ("session", "loaded", "expected", "diffs", "mcp", "bundled",
                         "not_compared"):
                 self.assertIn(key, x)
-            self.assertEqual(x["tree"][0]["kind"], "group")
+            self.assertIn(x["leaves"][0]["kind"], ("skill", "agent"))
+            for leaf in x["leaves"]:
+                self.assertTrue(leaf["owner"] and leaf["owner_title"], leaf)
+            for info in x["plugins"].values():
+                self.assertEqual(set(info), {"name", "mark", "version", "src",
+                                             "description"})
             for d in x["diffs"]:
                 self.assertIn("status", d)
 
@@ -644,33 +647,152 @@ class AgentDiffTest(Base):
         d = resolve.session_diff(s)
         self.assertIs(d.agents, M.UNKNOWN)
         self.assertEqual([x for x in d.diffs if x.item == "agent"], [])
-        keys = [n.key for n in d.tree]
-        self.assertNotIn("group:builtin-agents", keys)
+        self.assertNotIn("builtin-agents", [x.owner for x in d.leaves])
 
     def test_tree_counts_and_builtin_group(self):
         d = self.detail(F.SID_BG, [F.agent_delta(
             F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT, "my-helper"], [], True,
             self.server, F.SID_BG, 901)])
-        nodes = {n.key: n for n in d.tree}
-        plugins = {c.key: c for c in nodes["group:plugins"].children}
-        sp = plugins["plugin:" + F.SUPERPOWERS]
-        self.assertEqual((sp.agents_loaded, sp.agents_expected), (1, 1))
+        owners = {}
+        for x in d.leaves:
+            owners.setdefault(x.owner, []).append(x)
+        sp = owners["plugin:" + F.SUPERPOWERS]
+        skills = [x for x in sp if x.kind == "skill"]
         self.assertEqual(resolve.count_text(sp), "skills %d/%d, agents 1/1" % (
-            sp.loaded, sp.expected))
-        fd = plugins["plugin:" + F.FRONTEND]
-        self.assertEqual((fd.agents_loaded, fd.agents_expected), (1, 0))
-        lk = plugins["plugin:" + F.LEARNING_KIT]
-        self.assertIsNone(lk.agents_expected)
-        self.assertEqual(resolve.count_text(lk), "%d/%d" % (lk.loaded, lk.expected))
-        bi = nodes["group:builtin-agents"]
-        self.assertEqual(bi.title, "Built-in agents (Claude Code %s)" % F.CC_VERSION)
-        self.assertEqual(sorted(x.title for x in bi.children), sorted(F.BUILTIN_AGENTS))
-        self.assertTrue(all(x.kind == "agent" for x in bi.children))
-        yours = nodes["group:your-agents"]
-        self.assertEqual([x.title for x in resolve._leaves(yours.children)], ["my-helper"])
-        att = [x.title for x in nodes["group:attention"].children]
-        self.assertIn(FD_AGENT, att)
+            sum(x.act == "yes" for x in skills), sum(x.exp != "no" for x in skills)))
+        fd = [x for x in owners["plugin:" + F.FRONTEND] if x.kind == "agent"]
+        self.assertEqual(resolve.count_text(fd), "1/0")   # agents only
+        lk = owners["plugin:" + F.LEARNING_KIT]
+        self.assertFalse([x for x in lk if x.kind == "agent"])
+        self.assertEqual(resolve.count_text(lk), "%d/%d" % (   # skills only
+            sum(x.act == "yes" for x in lk), sum(x.exp != "no" for x in lk)))
+        bi = owners["builtin-agents"]
+        self.assertEqual(bi[0].owner_title, "Built-in agents (Claude Code %s)" % F.CC_VERSION)
+        self.assertEqual(sorted(x.title for x in bi), sorted(F.BUILTIN_AGENTS))
+        self.assertTrue(all(x.kind == "agent" for x in bi))
+        yours = [x for x in d.leaves if resolve.leaf_group(x) == "your-agents"]
+        self.assertEqual([x.title for x in yours], ["my-helper"])
+        self.assertIn(FD_AGENT, [x.title for x in d.leaves if x.diff])
+        text = "\n".join(cli.tree_lines(d, self.home, 100))
+        self.assertIn("  Built-in agents (Claude Code %s)  %d/%d loaded  [bndl]" % (
+            F.CC_VERSION, len(F.BUILTIN_AGENTS), len(F.BUILTIN_AGENTS)), text)
+        self.assertIn("  Your agents  1/1 loaded", text)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Account sync now also installs each synced skill as a "<name>@synced"
+# plugin ("docs:docs") while sessions started before that loaded it as
+# "anthropic-skills:docs": the same files under another name, so a restart
+# would add nothing new (seen 2026-12-10).
+DOCS = "docs@synced"
+
+
+class SyncedAliasTest(Base):
+    def setUp(self):
+        super().setUp()
+        import shutil
+        self.pd = self.fx.path(".claude", "plugins", "synced", F.SYNC_ID, "docs")
+        shutil.copytree(self.fx.path(".claude", "skills", "synced", F.SYNC_ID, "docs"),
+                        os.path.join(self.pd, "skills", "docs"))
+        F._write_json(self.pd + ".meta.json", {"name": "docs", "version": "0.1.0"})
+        self.edit_data(lambda d: d["plugin_list"].append({
+            "id": DOCS, "version": "0.1.0", "scope": "synced", "enabled": True,
+            "installPath": self.pd}))
+        self.installed_at(self.pd, LISTING_AT + 86400)   # after the listing
+
+    def leaf(self, d, name):
+        for n in d.leaves:
+            if n.kind == "skill" and n.title == name:
+                return n
+        self.fail("no leaf %s" % name)
+
+    def test_same_files_under_old_name_is_not_a_restart(self):
+        d = self.detail(F.SID_HOME)
+        self.assertNotIn("docs:docs", [x.name for x in d.diffs])
+        self.assertNotIn("docs:docs", [x.name for x in d.not_compared])
+        leaf = self.leaf(d, "docs:docs")
+        self.assertEqual((leaf.act, leaf.exp, leaf.diff), ("yes", "yes", ""))
+        self.assertIn("anthropic-skills:docs", leaf.reason)
+        self.assertIn("same files", leaf.reason)
+
+    def test_different_files_still_need_a_restart(self):
+        with open(os.path.join(self.pd, "skills", "docs", "SKILL.md"), "a",
+                  encoding="utf-8") as f:
+            f.write("\nchanged\n")
+        self.changed()
+        d = self.detail(F.SID_HOME)
+        self.assertIn(("docs:docs", "+"), [(x.name, x.kind) for x in d.diffs])
+
+    def test_old_name_not_loaded_still_needs_a_restart(self):
+        loaded = [n for n in F.LOADED[F.SID_HOME] if n != "anthropic-skills:docs"]
+        F.append_records(self.fx.transcript(self.home, F.SID_HOME), [
+            F._skill_listing(loaded, True, self.home, F.SID_HOME, 90)])
+        self.changed()
+        d = self.detail(F.SID_HOME)
+        self.assertIn(("docs:docs", "+"), [(x.name, x.kind) for x in d.diffs])
+
+
+class RestartedBeforeListingTest(ResolveTestBase):
+    """A restart (cck's R) or resume writes its own full skill_listing only with
+    the next message: until then the last one is the old process's, so the
+    session must not keep saying "needs a restart"."""
+
+    def home(self):
+        return next(s for s in resolve.sessions() if s.session_id == F.SID_HOME)
+
+    def test_started_after_listing(self):
+        s = self.home()
+        last = sources.last_record_time(s.transcript)
+        s.started_at_ms = int((last + 60) * 1000)   # nothing written since
+        d = resolve.session_diff(s)
+        self.assertTrue(s.relisting)
+        self.assertIs(s.pending, M.UNKNOWN)
+        self.assertFalse(tui.session_attention(s))
+        self.assertIn(tui.RELISTING_SHORT, tui.session_facts(s, None))
+        self.assertIs(d.diffs, M.UNKNOWN)
+
+    def test_written_since_start_is_compared(self):
+        # A resume records only what changed (2.1.339), not a new full listing:
+        # once it wrote anything, the listing plus those changes is current.
+        s = self.home()
+        listed = sources.last_full_listing_time(s.transcript)
+        self.assertGreater(sources.last_record_time(s.transcript), listed + 1)
+        s.started_at_ms = int((listed + 1) * 1000)
+        resolve.session_diff(s)
+        self.assertFalse(s.relisting)
+        self.assertEqual(s.pending, {"+": 2, "-": 1, "?": 0})
+
+    def test_listing_after_start_is_compared(self):
+        s = self.home()
+        listed = sources.last_full_listing_time(s.transcript)
+        s.started_at_ms = int((listed - 60) * 1000)
+        resolve.session_diff(s)
+        self.assertFalse(s.relisting)
+        self.assertEqual(s.pending, {"+": 2, "-": 1, "?": 0})
+
+
+class OverrideNotAppliedTest(ResolveTestBase):
+    """A skill hidden by skillOverrides that a listing made after the settings
+    file last changed still has: Claude Code did not apply the override (seen
+    with anthropic-skills:deep-research, 2.1.339), so a restart drops nothing."""
+
+    def home(self):
+        return next(s for s in resolve.sessions() if s.session_id == F.SID_HOME)
+
+    def test_listing_newer_than_settings(self):
+        s = self.home()
+        local = sources.read_settings_layers(s.cwd)[M.LAYER_LOCAL].path
+        later = os.stat(local).st_mtime + 3600
+        with mock.patch.object(sources, "last_full_listing_time", lambda t: later):
+            d = resolve.session_diff(s)
+        self.assertNotIn("simplify", [x.name for x in d.diffs])
+        nc = {x.name: x for x in d.not_compared}
+        self.assertEqual(nc["simplify"].status, resolve.ST_OVERRIDE_IGNORED)
+        self.assertIn("a restart would not drop it", nc["simplify"].reason)
+
+    def test_settings_newer_than_listing(self):
+        d = resolve.session_diff(self.home())
+        self.assertIn(("simplify", "-"), [(x.name, x.kind) for x in d.diffs])

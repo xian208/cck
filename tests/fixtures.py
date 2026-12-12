@@ -21,8 +21,8 @@ Layout created by build():
         .claude/plugins/marketplaces/<GIT_MKT>/  git copy (.git HEAD, packed-refs, logs)
         .local/share/claude/versions/2.1.337  fake Claude Code executable (bundled skills)
         .local/share/claude-skills/react-best-practices/SKILL.md (symlink target)
-        service/hpc-arena-server/.claude/settings.json + settings.local.json
-        service/hpc-arena-runner/.claude/   (empty, like the real machine)
+        service/hub-store-server/.claude/settings.json + settings.local.json
+        service/hub-store-runner/.claude/   (empty, like the real machine)
       bin/claude                    fake claude (python), logs argv
       fake-claude-data.json         canned outputs
       claude-argv.log               one JSON line per invocation: {"argv", "cwd"}
@@ -98,6 +98,9 @@ PLUGIN_SKILLS = {
 }
 USER_SKILLS = ["vercel-react-best-practices"]
 SYNCED_SKILLS = ["anthropic-skills:docs", "anthropic-skills:pdf"]
+SYNCED_SOURCES = {   # manifest.json source and updatedAt (noon UTC: one date in most zones)
+    "docs": ("anthropic-example", "2026-09-14T12:00:20.360987Z"),
+    "pdf": ("anthropic", "2026-12-02T12:00:20.360987Z")}
 
 USER_SKILL_OVERRIDES = {"superpowers:writing-plans": "off",
                         "pdf": "name-only"}  # synced: bare name
@@ -222,6 +225,7 @@ CTX_CATEGORIES = [("System prompt", 2739, "used"), ("System tools", 2356, "used"
                   ("Messages", 1498, "used"), ("Autocompact buffer", 33000, "buffer"),
                   ("Free space", 359438, "free")]
 CTX_TOTAL, CTX_MAX = 7562, 400000
+CTX_WINDOWS = {"claude-sonnet-5-5": 300000}   # the fake's window with --model
 
 
 def context_stream():
@@ -379,8 +383,7 @@ def _message(role, text, cwd, sid, n):
 def _write_jsonl(path, records, tail=""):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, separators=(",", ":")) + "\n")
+        f.writelines(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
         f.write(tail)
 
 
@@ -396,8 +399,7 @@ def write_big_transcript(path, size_mb, cwd, session_id):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(json.dumps(_skill_listing(initial, True, cwd, session_id, 1)) + "\n")
-        for _ in range(int(size_mb * 1024 * 1024 / len(filler)) + 1):
-            f.write(filler)
+        f.writelines(filler for _ in range(int(size_mb * 1024 * 1024 / len(filler)) + 1))
         f.write(json.dumps(_skill_listing(delta, False, cwd, session_id, 2)) + "\n")
     return initial + delta
 
@@ -433,6 +435,8 @@ import json, os, sys, time
 DATA = %(data)r
 with open(DATA, encoding="utf-8") as f:
     d = json.load(f)
+CTX_ARGV = ["-p", "--no-session-persistence", "--output-format", "stream-json",
+            "--verbose", "--settings", '{"disableAllHooks": true}', "/context"]
 argv = sys.argv[1:]
 with open(d["log"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
@@ -543,15 +547,21 @@ elif len(argv) == 3 and argv[0] == "purge" and argv[2] == "--yes":
         with open(cj, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     print("Deleted Claude Code data for %%s" %% argv[1])
-elif argv == ["-p", "--no-session-persistence", "--output-format", "stream-json",
-              "--verbose", "--settings", '{"disableAllHooks": true}', "/context"]:
+elif argv == CTX_ARGV or (len(argv) == 10 and argv[5] == "--model"
+                          and argv[:5] + argv[7:] == CTX_ARGV):
     import re
     enc = re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
     os.makedirs(os.path.join(d["home"], ".claude", "projects", enc, "memory"), exist_ok=True)
     delay = os.environ.get("FAKE_CLAUDE_CONTEXT_DELAY")
     if delay:
         time.sleep(float(delay))
-    print("\n".join(d["context_stream"]))
+    lines = d["context_stream"]
+    if len(argv) == 10:   # --model: that model, and its window (FAKE_WINDOWS)
+        m = argv[6]
+        lines = [x.replace('"claude-opus-5-5"', json.dumps(m)).replace(
+            '"raw_max_tokens": %%d' %% d["ctx_max"], '"raw_max_tokens": %%d'
+            %% d["windows"].get(m, d["ctx_max"])) for x in lines]
+    print("\n".join(lines))
 else:
     sys.stderr.write("fake claude: command not allowed: %%r\n" %% (argv,))
     sys.exit(2)
@@ -569,8 +579,8 @@ class FakeEnv:
         self.argv_log = os.path.join(root, "claude-argv.log")
         self.projects = {
             "home": self.home,
-            "server": os.path.join(self.home, "service", "hpc-arena-server"),
-            "runner": os.path.join(self.home, "service", "hpc-arena-runner"),
+            "server": os.path.join(self.home, "service", "hub-store-server"),
+            "runner": os.path.join(self.home, "service", "hub-store-runner"),
         }
         self.missing_project = os.path.join(self.home, "gone-project")
 
@@ -754,8 +764,8 @@ def build(root=None):
         short = full.split(":")[1]
         _skill_md(os.path.join(synced_dir, short), short, DESCRIPTIONS[short], quoted=True)
         manifest.append({"skillId": short, "name": short, "description": DESCRIPTIONS[short],
-                         "source": "anthropic-example", "isOwn": False,
-                         "updatedAt": "2026-12-02T19:00:20.360987Z"})
+                         "source": SYNCED_SOURCES[short][0], "isOwn": False,
+                         "updatedAt": SYNCED_SOURCES[short][1]})
     _write_json(os.path.join(synced_dir, "manifest.json"),
                 {"lastUpdated": 1796431592596, "skills": manifest})
 
@@ -865,7 +875,7 @@ def build(root=None):
     # --- session files
     sock_dir = os.path.join(root, "run")
     _write_json(P(".claude", "sessions", "4242.json"), {
-        "pid": 4242, "sessionId": SID_HOME, "cwd": home, "startedAt": 1796663628489,
+        "pid": 4242, "sessionId": SID_HOME, "cwd": home, "startedAt": 1796119080000,
         "procStart": "279901795", "version": CC_VERSION, "peerProtocol": 1,
         "kind": "interactive", "entrypoint": "cli", "tmux": "0:@0.%0",
         "messagingSocketPath": os.path.join(sock_dir, "4242.sock"),
@@ -920,13 +930,14 @@ def build(root=None):
     }
     agents = [
         {"id": SID_BG[:8], "cwd": server, "kind": "background", "startedAt": 1793677256623,
-         "sessionId": SID_BG, "name": "hpcjudge-deploy-systemtest-prep", "state": "blocked"},
-        {"pid": 4242, "cwd": home, "kind": "interactive", "startedAt": 1796663628489,
+         "sessionId": SID_BG, "name": "hubstore-deploy-systemtest-prep", "state": "blocked"},
+        {"pid": 4242, "cwd": home, "kind": "interactive", "startedAt": 1796119080000,
          "sessionId": SID_HOME, "name": "ubuntu-77", "status": "busy"},
     ]
     _write_json(fx.data_path, {"home": home, "log": fx.argv_log, "plugin_list": plugin_list,
                                "details": details, "agents": agents,
-                               "context_stream": context_stream()})
+                               "context_stream": context_stream(),
+                               "ctx_max": CTX_MAX, "windows": CTX_WINDOWS})
     _write(fx.claude_bin, FAKE_CLAUDE % {"python": sys.executable, "data": fx.data_path})
     os.chmod(fx.claude_bin, 0o755)
     return fx
