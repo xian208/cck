@@ -300,6 +300,8 @@ class FakeSources:
                 scope=d["scope"], install_path=d.get("installPath"),
                 enabled=d["enabled"], builtin=mkt == "builtin",
                 synced=d["scope"] == "synced", description=d.get("summary", ""),
+                shadowed_by=sources._shadowed_by(d),
+                account_source=sources.account_source(d.get("installPath")),
                 mcp_servers=list(d.get("mcpServers", {}))))
         return out
 
@@ -334,6 +336,7 @@ class FakeSources:
     # Pure file readers: use the real implementations against the fake HOME.
     def __getattr__(self, name):
         if name in ("marketplaces", "installed_records", "plugin_json_version",
+                    "checkout_plugin_version", "tilde",
                     "listing_descriptions", "listing_aliases", "last_full_listing_time", "last_record_time",
                     "cleared_from", "disabled_mcp_servers",
                     "transcript_version", "claude_executable",
@@ -344,7 +347,7 @@ class FakeSources:
                     "version_older", "transcript_project_dir", "versions_dir",
                     "scoped_installs", "last_plugin_reload", "invoked_skills", "transcript_titles",
                     "plugin_agents", "loaded_agents", "user_agents", "project_agents",
-                    "tilde", "iso_time", "_is_int", "_int"):
+                    "iso_time", "_is_int", "_int"):
             return getattr(sources, name)
         raise AttributeError(name)
 

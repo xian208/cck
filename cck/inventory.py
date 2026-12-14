@@ -1230,13 +1230,18 @@ def _plugins(states, c, smode, plugin_nodes):
     for st in states:
         p = st.plugin
         words, short = MARK_STATE.get(st.mark, UNREADABLE)
+        if p.shadowed_by:
+            words, short = "not loaded: shadowed", "shadowed"
         n = Node(key="plugins/" + p.id, name=p.name, kind="plugin", group="plugins",
                  target=st, ref=st, state=words, state_short=short,
                  actions=("o", "O", "e") if _togglable(st) else ("e",))
         layer = LAYER_WORD.get(st.src) if isinstance(st.src, str) else None
         ver = p.version if isinstance(p.version, str) and p.version != "unknown" else None
         if p.latest_status == model.LATEST_OUTDATED and isinstance(p.latest, str):
-            n.facts.append("%s available (update with /plugin)" % p.latest)
+            n.facts.append("%s in %s (u: how to update)" % (p.latest, p.latest_note) if p.synced
+                           else "%s available (update with /plugin)" % p.latest)
+        if p.shadowed_by:
+            n.facts.append("%s is loaded instead" % p.shadowed_by)
         count = getattr(st.usage, "count", None)
         used = ("never used" if count == 0 else "used %s" % _plural(count, "time")) \
             if sources._int(count) is not None else ""
@@ -1250,7 +1255,7 @@ def _plugins(states, c, smode, plugin_nodes):
             n.facts.append("MCP: " + ", ".join(p.mcp_servers))
         if p.description:
             n.facts.append(p.description)
-        share = resolve.context_plugin(c, p.name) if c is not None else None
+        share = resolve.context_plugin(c, p.name) if c is not None and not p.shadowed_by else None
         if share is not None and sources._int(share["start"]) is not None:
             n.tokens = n.at_start = share["start"]
             if share["mcp_all"] and share["mcp_start"] is not UNKNOWN \

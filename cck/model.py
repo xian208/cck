@@ -52,7 +52,9 @@ run_claude(args, cwd=None, timeout=None) -> str | UNKNOWN
     # ValueError unless args match ALLOWED_CLAUDE_COMMANDS; timeout kills the group
 set_plugin_enabled(plugin_id, on, scope, cwd) -> (bool, str)   # write exception 2
 plugin_id_ok(plugin_id) -> bool        # set_plugin_enabled would accept it
-same_files(a, b) -> bool | UNKNOWN     # same files, same bytes (synced skill copies)
+same_files(a, b, max_bytes, hidden=False) -> bool | UNKNOWN   # same files, same bytes
+account_source(install_path) -> (marketplace, kind) | None   # of a synced plugin
+checkout_plugin_version(marketplace, name) -> (version, path) | None   # ~/code/<marketplace>
 purge_project(path) -> (bool, str)     # write exception 3
 update_plugin(plugin_id, marketplace, scope=None, cwd=None) -> (bool, str)   # exception 8
 context_start(dir, refresh=False, allow_untrusted=False, model=None)
@@ -173,6 +175,7 @@ prefetch_bundled() -> threading.Thread
 bundled_text(b) -> str; elsewhere_text(b) -> str
 compare_versions(installed, latest) -> LATEST_* | UNKNOWN
 latest_version(p, mkts, recs) -> (latest, status, note)   # local copy only
+account_update_steps(p) -> list[str]; account_update_text(p) -> str   # synced plugins
 project_badge_plugins(dir) -> (on, off) | "settings unk"
 pick_session_name(live, live_source, titles) -> (name, source) | (None, None)
 label_sessions(sessions, home=None, now=None) -> sessions   # never a session id
@@ -303,6 +306,9 @@ EVIDENCE_DESC = "desc"   # description found in the executable
 
 BUILTIN_SUFFIX = "@builtin"
 SYNCED_SCOPE = "synced"
+# marketplace_kind of a synced plugin's .meta.json (seen in 2.1.346)
+ACCOUNT_MARKETPLACE = "account_marketplace"
+ACCOUNT_UPLOADS = "account_uploads"
 SYNCED_SKILL_PREFIX = "anthropic-skills"
 
 _CONTEXT = ("-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose")
@@ -360,6 +366,8 @@ class Plugin:
     latest_note: str = ""
     index_updated: Any = UNKNOWN
     mcp_servers: list = field(default_factory=list)
+    shadowed_by: Optional[str] = None   # synced: id of the same-named local plugin loaded instead
+    account_source: Any = None     # synced: (marketplace name, its kind) on claude.ai
 
 
 @dataclass

@@ -189,7 +189,8 @@ HELP_TEXT = [
     "                      same confirmation (the same files written)",
     "  u on a plugin       claude plugin marketplace update, then claude",
     "                      plugin update, after y; sessions use the new",
-    "                      version once they restart",
+    "                      version once they restart; on a plugin of your",
+    "                      claude.ai account: how to update it there",
     "  R on a session      in tmux: Ctrl-C in its pane, then its command",
     "                      again: a remote-control reconnects its sessions, a",
     "                      claude typed there runs as claude --resume <id>",
@@ -334,7 +335,8 @@ HELP_TEXT = [
     "      toggle it, but enabledPlugins in settings still applies",
     "  [-] read-only, off (src shows the settings layer if one decides)",
     "  [!] named in enabledPlugins but not installed",
-    "  ver 1.0.0*   the local marketplace copy has a newer version",
+    "  ver 1.0.0*   the local marketplace copy has a newer version; for a",
+    "               plugin of your claude.ai account, ~/code/<marketplace>",
     "",
     "Left pane",
     "  under a project:",
@@ -1336,7 +1338,10 @@ def plugin_facts(st):
     p = st.plugin
     parts = []
     ver, latest = fmt_version(p.version), fmt_version(p.latest)
-    if p.installed is not False and ver not in (UNKNOWN_SHORT, NA.text):
+    if p.synced:   # the summary says whether there is a newer one, and how to get it
+        if ver not in (UNKNOWN_SHORT, NA.text):
+            parts.append("Version %s." % ver)
+    elif p.installed is not False and ver not in (UNKNOWN_SHORT, NA.text):
         if p.latest_status == LATEST_OUTDATED:
             parts.append("Version %s; %s is available (update with /plugin)." % (ver, latest))
         elif latest not in (UNKNOWN_SHORT, NA.text):
@@ -4101,9 +4106,13 @@ class App:
             self.status = "u updates a plugin: select a plugin, or a skill of one, on the right"
             return
         p = st.plugin
+        steps = resolve.account_update_steps(p)
+        if steps:
+            self.overlay = ("update " + p.name, self._account_update_lines(p, steps))
+            return
         if p.builtin or p.synced or not p.marketplace or p.installed is False:
             self.status = "%s %s: cck cannot update it" % (p.name, (
-                "is built in" if p.builtin else "comes from your account" if p.synced
+                "is built in" if p.builtin else "is not loaded (%s is)" % p.shadowed_by if p.synced
                 else "is not installed" if p.installed is False else "has no marketplace"))
             return
         cur = p.version if isinstance(p.version, str) else "unknown"
@@ -4122,6 +4131,16 @@ class App:
         self.update_plan = {"id": p.id, "marketplace": p.marketplace,
                             "scope": p.scope if p.scope in sources.TOGGLE_SCOPES else None,
                             "dir": self.current_dir()}
+
+    @staticmethod
+    def _account_update_lines(p, steps):
+        """What u shows for a synced plugin: cck cannot update it, the user can."""
+        lines = ["Update %s" % p.name, ""]
+        lines += wrap(resolve.account_update_text(p).split(" To update:")[0], 70)
+        lines += wrap("It is synced from your claude.ai account, which cck never changes.", 70)
+        for i, step in enumerate(steps, 1):
+            lines += [""] + wrap("%d. %s" % (i, step), 70)
+        return lines
 
     def _start_update(self, plan):
         """Run the update of plan in the background; poll reports it."""
@@ -5292,7 +5311,7 @@ class App:
         if missing:
             lines.append("Named in enabledPlugins but not installed: %s." % ", ".join(missing))
         if updates:
-            lines.append("Updates in the local marketplace copy: %s." % ", ".join(
+            lines.append("Updates known on this machine: %s." % ", ".join(
                 "%s %s -> %s" % (st.plugin.name, st.plugin.version,
                                  unk(st.plugin.latest, False) or st.plugin.latest)
                 for st in updates))

@@ -14,6 +14,8 @@ import threading
 
 from . import remote, sources
 from .model import (
+    ACCOUNT_MARKETPLACE,
+    ACCOUNT_UPLOADS,
     BUILTIN_SUFFIX,
     DIFF_ADD,
     DIFF_REMOVE,
@@ -217,7 +219,10 @@ def _decide_mark(pid, layers, home, plugin):
 
 def _decide_readonly(p, layers, home):
     """(mark, src, effective) of a built-in or synced plugin; with no layer
-    naming it, plugin list's enabled flag decides."""
+    naming it, plugin list's enabled flag decides. One that a same-named local
+    plugin replaces is not loaded, whatever that flag says."""
+    if p.shadowed_by:
+        return MARK_READONLY_OFF, LAYER_ACCOUNT, False
     value, src = _first_set(_chain(layers, home, lambda layer: _layer_value(layer, p.id)))
     listed = p.enabled if isinstance(p.enabled, bool) else UNKNOWN
     if value is UNKNOWN:
@@ -2909,9 +2914,12 @@ def latest_version(p, mkts, recs):
             return m.commit[:12], LATEST_CURRENT, "commit matches the marketplace copy"
         if rec_sha is None:
             return m.commit[:12], UNKNOWN, "install record could not be read"
+        if isinstance(installed, str) and p.install_path and d.startswith(base + os.sep) \
+                and sources.same_files(p.install_path, d, hidden=True) is True:
+            return installed, LATEST_CURRENT, (
+                "the marketplace moved, but this plugin's files are the same")
         return m.commit[:12], LATEST_OUTDATED, (
-            "commit-hash version; the marketplace moved, plugin files may be unchanged; "
-            "medium confidence")
+            "commit-hash version; the marketplace moved; medium confidence")
     if not isinstance(src, dict):
         return UNKNOWN, UNKNOWN, "marketplace entry has no usable source"
     sha = src.get("sha") if isinstance(src.get("sha"), str) else None
@@ -2933,6 +2941,12 @@ def latest_version(p, mkts, recs):
 def _fill_latest(p, mkts, recs):
     if _is_readonly(p):
         p.index_updated = p.latest = p.latest_status = NA
+        if p.account_source and not p.shadowed_by:
+            found = sources.checkout_plugin_version(p.account_source[0], p.name)
+            status = compare_versions(p.version, found[0]) if found else UNKNOWN
+            if status in (LATEST_CURRENT, LATEST_OUTDATED):   # an older checkout says nothing
+                p.latest, p.latest_status = found[0], status
+                p.latest_note = sources.tilde(found[1])
         return
     m = mkts.get(p.marketplace) if isinstance(mkts, dict) else None
     if m is not None:
@@ -2953,7 +2967,50 @@ def _fill_description(p, mkts):
         p.description = desc.strip()
 
 
+ACCOUNT_PLUGINS_URL = "claude.ai/customize/plugins"
+ACCOUNT_THEN = ("Then start a new Claude Code session; if it says \"Plugins changed\", run "
+                "/reload-plugins there.")
+
+
+def account_update_steps(p):
+    """How to update a synced plugin, as a list of sentences; [] for other plugins and
+    for a synced copy that is not loaded. cck never changes the claude.ai account."""
+    if not _is_synced(p) or p.shadowed_by:
+        return []
+    name, kind = p.account_source or (None, None)
+    if kind == ACCOUNT_MARKETPLACE:
+        how = ("On %s, find the marketplace \"%s\" and choose \"Check for updates\"."
+               % (ACCOUNT_PLUGINS_URL, name))
+    elif kind == ACCOUNT_UPLOADS:
+        how = "Upload the new version on %s." % ACCOUNT_PLUGINS_URL
+    else:
+        how = "Look for a newer version on %s." % ACCOUNT_PLUGINS_URL
+    return [how, ACCOUNT_THEN]
+
+
+def account_update_text(p):
+    """What is known of a newer version of a synced plugin, and how to get it."""
+    steps = account_update_steps(p)
+    if not steps:
+        return ""
+    if p.latest_status == LATEST_CURRENT:
+        return "Version %s, the same as in %s." % (p.version, p.latest_note)
+    known = ("Update available: %s -> %s (in %s)." % (p.version, p.latest, p.latest_note)
+             if p.latest_status == LATEST_OUTDATED else
+             "cck cannot tell whether claude.ai has a newer version.")
+    return " ".join([known, "To update:"] + steps)
+
+
 def _readonly_summary(st, home):
+    p = st.plugin
+    if p.shadowed_by:
+        return ("%s: synced from your account, not loaded: %s on this machine has the same "
+                "name and is loaded instead; read-only in cck." % (p.name, p.shadowed_by))
+    how = account_update_text(p)
+    return _readonly_state(st, home) + (" " + how if how else "")
+
+
+def _readonly_state(st, home):
     p = st.plugin
     kind = "built-in plugin" if _is_builtin(p) else "synced from your account"
     eff = st.effective

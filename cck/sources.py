@@ -635,8 +635,49 @@ def plugin_list(cwd=None):
             scope=scope if isinstance(scope, str) else UNKNOWN, install_path=ip,
             enabled=p["enabled"] if isinstance(p.get("enabled"), bool) else UNKNOWN,
             builtin=pid.endswith(BUILTIN_SUFFIX), synced=scope == SYNCED_SCOPE,
-            description=desc, mcp_servers=servers))
+            description=desc, mcp_servers=servers, shadowed_by=_shadowed_by(p),
+            account_source=account_source(ip) if scope == SYNCED_SCOPE else None))
     return out
+
+
+def _shadowed_by(p):
+    """Id of the plugin that plugin list says is loaded instead of p, or None."""
+    notes = p.get("noteDetails")
+    for x in notes if isinstance(notes, list) else ():
+        if isinstance(x, dict) and x.get("type") == "synced-plugin-shadowed":
+            return _str_or_none(x.get("related")) or "another plugin"
+    return None
+
+
+def account_source(install_path):
+    """(marketplace name, kind) of a synced plugin, from the .meta.json beside its
+    folder; None if there is none."""
+    data = _read_json_memo(install_path + ".meta.json") if install_path else None
+    data = data if isinstance(data, dict) else {}
+    name, kind = data.get("marketplace_name"), data.get("marketplace_kind")
+    return (name, kind) if isinstance(name, str) and isinstance(kind, str) else None
+
+
+def checkout_plugin_version(marketplace, name):
+    """(version, checkout) of plugin name in ~/code/<marketplace>, when that is a git
+    checkout whose marketplace.json lists it; None if not. claude.ai names only the
+    marketplace of a synced plugin, not its repository."""
+    if not _SLUG_PART.match(marketplace):
+        return None
+    repo = os.path.join(home(), "code", marketplace)
+    if _git_dir(repo) is None:
+        return None
+    index = _read_json_memo(os.path.join(repo, ".claude-plugin", "marketplace.json"))
+    plugins = index.get("plugins") if isinstance(index, dict) else None
+    for e in plugins if isinstance(plugins, list) else ():
+        if not isinstance(e, dict) or e.get("name") != name:
+            continue
+        src, base = e.get("source"), os.path.realpath(repo)
+        d = os.path.realpath(os.path.join(repo, src)) if isinstance(src, str) else ""
+        v = plugin_json_version(d) if d.startswith(base + os.sep) else None
+        v = v if isinstance(v, str) else e.get("version")
+        return (v, repo) if isinstance(v, str) else None
+    return None
 
 
 def _server_names(data):
@@ -1279,12 +1320,14 @@ def _raise(e):
 _SAME_FILES = {}
 
 
-def same_files(a, b, max_bytes=4 << 20):
-    """Do folders a and b hold the same files and bytes? UNKNOWN if unreadable or over max_bytes."""
+def same_files(a, b, max_bytes=4 << 20, hidden=False):
+    """Do folders a and b hold the same files and bytes? UNKNOWN if unreadable or over max_bytes.
+    hidden: compare hidden folders too (.claude-plugin), but .git and Claude Code's .in_use."""
     def files(root):
         out = {}
         for d, dirs, names in os.walk(root, onerror=_raise):
-            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".")
+                             or hidden and x not in (".git", ".in_use"))
             for n in names:
                 full = os.path.join(d, n)
                 st = os.stat(full)
