@@ -921,7 +921,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="cck", description=(
         "View Claude Code plugins, skills, MCP servers and sessions. With no "
         "subcommand, starts the interactive UI, which can also turn plugins, skills and "
-        "MCP servers on or off (o), update a plugin (u), restart sessions (R, A), "
+        "MCP servers on or off (o), update a plugin (u), restart a session (R) or all that need it (A), "
         "delete old data (x) and save a settings profile (p); it asks before each "
         "change."))
     p.add_argument("--version", action="version", version="cck " + __version__)

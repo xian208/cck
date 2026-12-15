@@ -67,7 +67,7 @@ user settings. That is only information.
 | `o` | turn a plugin, skill or MCP server on or off |
 | `U` | undo the last change made with `o` |
 | `R` | on a session: restart it; elsewhere: restart cck |
-| `A` | restart every idle session on an older Claude Code |
+| `A` | restart every idle session marked `!` (changed skills or MCP servers, or an older Claude Code) |
 | `t` | go to the session's tmux pane |
 | `?` | all keys and details |
 | `q` | quit |
@@ -87,7 +87,7 @@ each one asks you first:
 | `o` on an MCP server | `~/.claude.json`, for that folder only |
 | `u` on a plugin | updates it, through `claude plugin update` |
 | `R` on a session | stops it and starts it again with the same conversation |
-| `A` | the same, for every idle session on an older Claude Code (busy ones are skipped) |
+| `A` | the same, for every idle session marked `!` (busy ones are skipped) |
 | `x` in Disk usage | deletes the selected data **for good** |
 | `p` on a remote-control session | saves a settings profile, and can add it to the project's `.claude/settings.local.json` |
 

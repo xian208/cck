@@ -62,7 +62,7 @@ cck
 | `o` | 開關 plugin、skill 或 MCP server |
 | `U` | 復原上一次用 `o` 做的改動 |
 | `R` | 在 session 上：重啟它；在其他地方：重啟 cck |
-| `A` | 一次重啟所有空閒、跑舊版 Claude Code 的 session |
+| `A` | 一次重啟所有空閒、標著 `!` 的 session（skill 或 MCP server 有變動，或跑舊版 Claude Code） |
 | `t` | 跳到那個 session 的 tmux 窗格 |
 | `?` | 全部按鍵和說明 |
 | `q` | 離開 |
@@ -81,7 +81,7 @@ cck
 | 在 MCP server 上按 `o` | `~/.claude.json`，只影響那個資料夾 |
 | 在 plugin 上按 `u` | 更新它，透過 `claude plugin update` |
 | 在 session 上按 `R` | 停止後重新啟動，對話會保留 |
-| 按 `A` | 同上，套用到所有空閒、跑舊版 Claude Code 的 session（忙碌中的會跳過） |
+| 按 `A` | 同上，套用到所有空閒、標著 `!` 的 session（忙碌中的會跳過） |
 | 在 Disk usage 按 `x` | **永久刪除**選取的資料 |
 | 在 remote-control session 上按 `p` | 儲存一份設定組合，也可以加進專案的 `.claude/settings.local.json` |
 

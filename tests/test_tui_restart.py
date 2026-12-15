@@ -1,5 +1,6 @@
 """R restarts cck; the keys line says R once cck's own files changed."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from helpers import Base, select_item
 
 from cck import remote, resolve, tui
+from cck.model import UNKNOWN
+
+NONE = {"+": 0, "-": 0, "?": 0}
 
 W = 120
 
@@ -128,8 +132,8 @@ class UpdateShownTest(Base):
         self.assertNotIn("→", title("2.1.346", 90))
 
 
-class RestartOldTest(Base):
-    """A restarts every idle session on an older Claude Code, after y."""
+class RestartAllTest(Base):
+    """A restarts every idle session a restart would change (the ! ones), after y."""
 
     def setUp(self):
         super().setUp()
@@ -139,8 +143,10 @@ class RestartOldTest(Base):
         self.app.poll(now=0)
         self.ss = self.app.sessions
         self.assertGreaterEqual(len(self.ss), 2)
+        self.assertIsNotNone(self.app.details)
         for i, s in enumerate(self.ss):
             s.state, s.pid, s.version = "idle", 901 + i, "2.1.347"
+            s.pending, s.pending_agents, s.mcp_restart = dict(NONE), None, None
 
     def plans(self, s):
         return dict(PLAN, pid=1000 + s.pid)
@@ -152,22 +158,46 @@ class RestartOldTest(Base):
                 mock.patch.object(remote, "bridge_of", side_effect=bridge or (lambda p: None)):
             self.app.handle_key("A")
 
-    def test_no_old_session(self):
-        self.assertNotIn("A restart old", self.app.keys_text(W))
+    def test_no_session_needs_it(self):
+        self.assertNotIn("A restart all", self.app.keys_text(W))
         self.press_A()
         self.assertIsNone(self.app.overlay)
-        self.assertIn("no session runs an older", self.app.status)
+        self.assertEqual("no session needs a restart", self.app.status)
+        self.ss[0].pending = UNKNOWN
+        self.press_A()
+        self.assertEqual("no session needs a restart (still checking 1)", self.app.status)
+
+    def test_every_reason_listed_and_checking_named(self):
+        a, b = self.ss[0], self.ss[1]
+        a.pending = dict(NONE, **{"+": 2})
+        a.mcp_restart, a.version = ["github"], "2.1.346"
+        b.pending = UNKNOWN
+        self.assertIn("A restart all !", self.app.keys_text(W))
+        self.press_A()
+        text = "\n".join(self.app.overlay[1])
+        self.assertIn("Restart 1 session?", text)
+        self.assertRegex(text, re.escape(resolve.session_display(a))
+                         + r" +adds 2 skills · drops 1 MCP server · 2\.1\.346 → 2\.1\.347\n")
+        self.assertIn("Still checking: " + resolve.session_display(b), text)
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            self.app.handle_key("y")
+        self.assertEqual([x[0][0]["pid"] for x in run.call_args_list], [1000 + a.pid])
+
+    def test_while_loading_only_the_version_counts(self):
+        self.ss[0].pending = dict(NONE, **{"+": 2})
+        self.app.details = None
+        self.press_A()
+        self.assertIn("still checking", self.app.status)
 
     def test_lists_old_skips_busy_and_y_restarts(self):
         a, b = self.ss[0], self.ss[1]
         a.version = b.version = "2.1.346"
         b.state = "busy"
-        self.assertIn("A restart old", self.app.keys_text(W))
+        self.assertIn("A restart all !", self.app.keys_text(W))
         self.press_A()
         text = "\n".join(self.app.overlay[1])
         self.assertIn("Restart 1 session?", text)
         self.assertIn("2.1.346 → 2.1.347", text)
-        self.assertIn("Already downloaded", text)
         self.assertIn("Skipped, busy: " + resolve.session_display(b), text)
         with mock.patch.object(remote, "restart", return_value=None) as run:
             self.app.handle_key("y")

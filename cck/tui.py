@@ -155,9 +155,11 @@ HELP_TEXT = [
     "  r              reload everything, claude plugin list included (rarely",
     "                 needed: cck shows changed settings, installs and",
     "                 sessions by itself within a few seconds)",
-    "  A              in the left pane: restart every idle session on an",
-    "                 older Claude Code (the newer one is already downloaded),",
-    "                 after a list and y; busy ones are skipped and named",
+    "  A              in the left pane: restart every idle session marked !",
+    "                 (skills, agents or MCP servers changed, or an older",
+    "                 Claude Code), after a list with the reason for each",
+    "                 and y; busy ones and ones still being checked are",
+    "                 skipped and named",
     "  R              on a session: restart it (see below); elsewhere: restart",
     "                 cck (quit and start again in the same place) to load a",
     "                 new version; the keys line says R when cck's own files",
@@ -366,12 +368,13 @@ HELP_TEXT = [
     "               the same name also show their folder, then their",
     "               start time. cck never shows session ids.",
     "  !            before the state: the session needs attention. A",
-    "               restart would add or drop skills (the settings changed",
-    "               since it started), or it runs an older Claude Code",
-    "               than the newest downloaded (auto-update downloads it;",
-    "               a restart switches to it, no claude update needed;",
-    "               bundled skills and account-synced plugin loading",
-    "               depend on the version). A restarts all of them",
+    "               restart would add or drop skills, agents or MCP servers",
+    "               (the settings changed since it started), or it runs an",
+    "               older Claude Code than the newest downloaded (auto-",
+    "               update downloads it; a restart switches to it, no",
+    "               claude update needed; bundled skills and account-",
+    "               synced plugin loading depend on the version). A",
+    "               restarts all of them",
     "  r            before the state (and the !): remote-control started",
     "               the session. Its right pane is the session's own, plus",
     "               what remote-control adds (see Right pane).",
@@ -3657,7 +3660,7 @@ class App:
                "o": (lambda: self._sw_switch()) if sw else lambda: self._plugin_key(False),
                "O": (lambda: self._sw_switch(True)) if sw else lambda: self._plugin_key(True),
                "m": self._ask_measure, "p": self._ask_profile, "R": self._restart,
-               "A": self._ask_restart_old if self.focus == "left" else lambda: None,
+               "A": self._ask_restart_all if self.focus == "left" else lambda: None,
                "h": lambda: setattr(self, "overlay", ("help", HELP_TEXT))}
         alias = {"k": "up", "j": "down", "g": "home", "G": "end",
                  " ": "v" if self.focus == "right" else "enter",
@@ -3738,20 +3741,42 @@ class App:
         self.overlay = ("restart " + names, lines)
         self.session_restart_plan = [self._restart_entry(plan, under)]
 
-    def _old_sessions(self):
-        """The listed sessions on an older Claude Code."""
-        return [x for x in (self.sessions if isinstance(self.sessions, list) else [])
-                if resolve.version_behind(x.version)]
+    def restart_reasons(self, s):
+        """Why session s needs a restart ('adds 2 skills', '2.1.346 → 2.1.347'): [] when
+        it does not, None while its skill diff is still being made."""
+        p = s.pending if self.details is not None else UNKNOWN   # as the ! marks
+        out = []
+        if isinstance(p, dict):
+            add, drop = p.get(DIFF_ADD) or 0, p.get(DIFF_REMOVE) or 0
+            if add or drop:
+                out.append(restart_words(add, drop, agents=s.pending_agents)[len("restart "):])
+        mcp = (getattr(s, "mcp_restart", None) or []) if isinstance(p, dict) else []
+        if mcp:
+            out.append("drops " + _plural(len(mcp), "MCP server"))
+        up = resolve.version_update(s.version)
+        if up:
+            out.append(up)
+        if not out and not isinstance(p, dict):
+            return None
+        return out
 
-    def _ask_restart_old(self):
-        """A: restart every idle session on an older Claude Code, after y."""
-        old = self._old_sessions()
-        if not old:
-            self.status = "no session runs an older Claude Code"
+    def _restart_needed(self):
+        """The listed sessions a restart would change (the ! ones)."""
+        return [x for x in (self.sessions if isinstance(self.sessions, list) else [])
+                if self.restart_reasons(x)]
+
+    def _ask_restart_all(self):
+        """A: restart every idle session a restart would change, after y."""
+        sessions = self.sessions if isinstance(self.sessions, list) else []
+        need = self._restart_needed()
+        if not need:
+            checking = [x for x in sessions if self.restart_reasons(x) is None]
+            self.status = ("no session needs a restart" + (
+                " (still checking %d)" % len(checking) if checking else ""))
             return
         plans, rows, busy, cannot, seen = [], [], [], [], set()
         name = resolve.session_display
-        for s in old:
+        for s in need:
             if id(s) in seen:
                 continue
             group = self._restart_group(s)
@@ -3766,28 +3791,36 @@ class App:
                 busy += b
                 continue
             for x in under:
-                up = resolve.version_update(x.version)
-                if up:
-                    rows.append((name(x), up))
-                else:   # current already: restarts with its remote-control
-                    rows.append(("  + %s (same remote-control)" % name(x), ""))
+                why = self.restart_reasons(x)
+                rows.append((name(x), " · ".join(why)) if why else
+                            ("  + %s (same remote-control)" % name(x), ""))
             plans.append(self._restart_entry(plan, under))
-        n = sum(1 for _, up in rows if up)
+        checking = [name(x) for x in sessions
+                    if id(x) not in seen and self.restart_reasons(x) is None]
         if not plans:
             self.status = "nothing restarted: " + "; ".join(
                 (["busy: " + ", ".join(busy)] if busy else [])
                 + (["cannot restart: " + ", ".join(cannot)] if cannot else []))
             return
-        w = max((dwidth(a) for a, up in rows if up), default=0)
+        n = sum(1 for _, why in rows if why)
+        w = max((dwidth(a) for a, why in rows if why), default=0)
         lines = ["Restart %s?" % _plural(n, "session"), ""]
-        lines += ["  " + (a + " " * (w - dwidth(a)) + "  " + up if up else a) for a, up in rows]
-        lines += ["", "Already downloaded; a restart switches to it."]
+        lines += ["  " + (a + " " * (w - dwidth(a)) + "  " + why if why else a)
+                  for a, why in rows]
+        lines.append("")
         if busy:
             lines += wrap("Skipped, busy: " + ", ".join(busy), 70)
         if cannot:
             lines += wrap("Skipped, cannot restart: " + ", ".join(cannot), 70)
-        lines += ["", "y restart   any other key: cancel"]
-        self.overlay = ("restart old sessions", lines)
+        if checking:
+            lines += wrap("Still checking: %s (pressing A again later includes %s if %s "
+                          "a restart)" % (", ".join(checking),
+                                          "it" if len(checking) == 1 else "them",
+                                          "it needs" if len(checking) == 1 else "they need"),
+                          70)
+        lines += ([""] if busy or cannot or checking else []) + [
+            "y restart   any other key: cancel"]
+        self.overlay = ("restart sessions", lines)
         self.session_restart_plan = plans
 
     def _tab(self):
@@ -5199,13 +5232,15 @@ class App:
                 pairs.append(("z", "fold all"))
             pairs += self._search_keys()
         on_session = it is not None and it["kind"] == "session"
-        if self.focus == "left" and self._old_sessions():
-            pairs.append(("A", "restart old"))
+        if self.focus == "left" and self._restart_needed():
+            pairs.append(("A", "restart all !"))
         pairs += [("tab", "pane"), ("r", "reload"),
                   ("R", "restart session" if on_session else "restart"), ("?", "help"),
                   ("q", "quit")]
         if self.code_changed and not on_session:   # first, and never dropped
             pairs = [("R", "restart: cck updated")] + [p for p in pairs if p[0] != "R"]
+        if dwidth(" ".join("%s %s" % p for p in pairs)) > width:   # A goes first (? lists it)
+            pairs = [p for p in pairs if p[0] != "A"]
         if dwidth(" ".join("%s %s" % p for p in pairs)) > width:
             trial = [p for p in pairs if p[0] not in ("tab", "j/k", "R")
                      or p == ("R", "restart: cck updated")]

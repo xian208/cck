@@ -42,7 +42,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out.getvalue().strip(), "cck " + cck.__version__)
         text = cli.build_parser().format_help()
         self.assertNotIn("Read-only", text)
-        for key in ("(o)", "(u)", "(R, A)"):
+        for key in ("(o)", "(u)", "(R)", "(A)", "(x)", "(p)"):
             self.assertIn(key, text)
 
     def test_overview_json(self):
