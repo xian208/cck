@@ -133,7 +133,8 @@ claude --permission-mode auto  # runs claude as before
 
 `cck claude` runs claude in the same terminal and waits. When cck restarts it,
 the wrapper stops claude and runs it again with `--resume`, in the same
-terminal and folder:
+terminal and folder. Anything else (`claude remote-control`, `claude -p`, a
+subcommand such as `claude mcp`) runs claude directly, as without the alias:
 
 ```
 cck: restarting claude: /home/you/.local/bin/claude --permission-mode auto --resume 1a2b3c4d-…
@@ -143,6 +144,8 @@ A `claude remote-control` started from a shell outside tmux moves to a new tmux
 session named `cck-<its --name>`, with the same folder and environment. Its old
 terminal goes back to the shell and says where it went; `tmux attach -t cck-myapp`
 (or `t` in cck) shows it. Its later restarts happen in that tmux session.
+A remote-control started by a shell loop (`while :; do claude remote-control;
+done`) is started again by that loop too, so stop the loop first.
 
 ## Limits
 

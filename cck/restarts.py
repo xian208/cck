@@ -134,28 +134,27 @@ def move_line(pl):
             % (pl["names"], one(pl["session"])))
 
 
+AGAIN = "skills, plugins, MCP servers and settings read again"
+
+
 def how_lines(pl):
     """What restarting plan pl does, for R's question."""
     cmd = one(" ".join(pl["argv"]))
     via = pl.get("via", "tmux")
     if via == "wrapper":
         text = ("cck asks cck claude to stop claude and run `%s` in the same terminal: "
-                "the same conversation, with skills, plugins, MCP servers and settings "
-                "read again." % cmd)
+                "the same conversation, with %s." % (cmd, AGAIN))
     elif via == "move":
-        text = ("cck starts a tmux session %s (same folder and environment), presses "
-                "Ctrl-C in the remote-control's terminal and runs `%s` in the new "
-                "session. It reconnects (the conversation stays) and reads skills, "
-                "plugins, MCP servers and settings again; its old terminal goes back to "
-                "the shell." % (one(pl["session"]), cmd))
+        text = ("cck starts a tmux session %s (same folder and environment), sends "
+                "Ctrl-C to the remote-control and runs `%s` in the new session; its old "
+                "terminal goes back to the shell. It reconnects (the conversation "
+                "stays), with %s." % (one(pl["session"]), cmd, AGAIN))
     elif pl.get("kind") == "claude":
         text = ("cck presses Ctrl-C in tmux pane %s until claude exits, then runs `%s` "
-                "there: the same conversation, with skills, plugins, MCP servers and "
-                "settings read again." % (pl["pane"], cmd))
+                "there: the same conversation, with %s." % (pl["pane"], cmd, AGAIN))
     else:
         text = ("cck presses Ctrl-C in tmux pane %s and runs `%s` there again. It "
-                "reconnects (the conversation stays) and reads skills, plugins, MCP "
-                "servers and settings again." % (pl["pane"], cmd))
+                "reconnects (the conversation stays), with %s." % (pl["pane"], cmd, AGAIN))
     return _tui.wrap(text, 70)
 
 

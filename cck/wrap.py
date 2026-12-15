@@ -1,17 +1,25 @@
 """cck claude [claude options...]: run claude in this terminal so that cck can restart
-it (R, A, cck restart) without tmux. cck sends SIGUSR1; this wrapper then stops its
-claude (SIGINT) and runs it again with --resume, in the same terminal and folder."""
+it (R, A, cck restart) without tmux. cck writes the command to run next (the one its
+question showed) to a private file and sends SIGUSR1; this wrapper then stops its
+claude (SIGINT, again every 1.5 s) and runs that command in the same terminal.
+Anything but an interactive session (remote-control, -p, a subcommand, --help) runs
+claude directly: there is nothing to resume."""
 
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import time
 
 from . import remote, sources
 
-POLL = 0.2   # s between looks at the restart flag while claude runs
+POLL = 0.2       # s between looks at the child and the restart flag
+PRESS_EVERY = 1.5   # s between SIGINTs while claude still runs
+GIVE_UP = 12.0   # s: then the restart is dropped (cck waits 15 s, so it reports it)
+DIRECT = ("-p", "--print", "-h", "--help", "-v", "--version")
 
 
 def real_claude():
@@ -23,36 +31,65 @@ def real_claude():
     return path
 
 
-def session_id_of(pid):
-    """The conversation id claude pid is in (~/.claude/sessions/<pid>.json), or None."""
-    data = sources.read_json(os.path.join(sources.claude_dir(), "sessions", "%d.json" % pid))
-    sid = data.get("sessionId") if isinstance(data, dict) else None
-    return sid if isinstance(sid, str) and sid else None
+def claude_commands():
+    """claude's subcommands (from claude --help), or None when it cannot be read."""
+    text = sources.run_claude(["--help"], timeout=20)
+    if not isinstance(text, str) or "Commands:" not in text:
+        return None
+    names = set()
+    for line in text.split("Commands:", 1)[1].splitlines():
+        m = re.match(r"^  (\S+)", line)
+        if m:
+            names.update(m.group(1).split("|"))
+    return names
+
+
+def interactive(argv):
+    """Does claude argv start an interactive session (one cck can resume)?"""
+    if any(a in DIRECT for a in argv):
+        return False
+    if argv and not argv[0].startswith("-"):   # a prompt, or a subcommand
+        cmds = claude_commands()
+        return cmds is not None and argv[0] not in cmds
+    return True
 
 
 def main(argv, err=None):
     """Run claude with argv until it exits on its own: its exit code (or its signal
-    again). On SIGUSR1 claude is stopped and run again with --resume."""
+    again). On SIGUSR1 claude is stopped and the command cck asked for runs."""
     err = err or sys.stderr
+    if os.environ.get(remote.WRAPPER_ENV) == str(os.getppid()):
+        err.write("cck: claude runs cck claude again (CCK_CLAUDE_BIN or a claude script "
+                  "that calls cck claude); run the real claude\n")
+        return 127
     claude = real_claude()
     if claude is None:
         err.write("cck: claude not found on PATH (or it is cck itself)\n")
         return 127
-    asked = []
+    argv = list(argv)
+    if not interactive(argv):
+        os.execv(claude, [claude] + argv)
+    asked, current = [], []
     signal.signal(signal.SIGUSR1, lambda *_: asked.append(True))
     # A Ctrl-C or Ctrl-\ typed in the terminal is for claude, not for this wrapper.
     # Handlers, not SIG_IGN, so claude starts with the default.
     for sig in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(sig, lambda *_: None)
+    # SIGTERM or SIGHUP to the wrapper alone: pass it on, then end as claude does.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: [_send(c, n) for c in current[-1:]])
     env = dict(os.environ, **{remote.WRAPPER_ENV: str(os.getpid())})
-    args, cwd = [claude] + list(argv), None
+    remote.take_wrap_request(os.getpid())   # one left by a cck that died: not for us
+    args, cwd = [claude] + argv, None
     while True:
+        del asked[:]
         try:
             child = subprocess.Popen(args, cwd=cwd, env=env)
         except OSError as e:
             err.write("cck: cannot run %s: %s\n" % (args[0], e.strerror))
             return 127
-        again = _wait(child, asked)
+        current[:] = [child.pid]
+        again = _wait(child, asked, err)
         if again is None:
             return _exit_code(child.returncode)
         args, cwd = again
@@ -60,28 +97,50 @@ def main(argv, err=None):
         err.flush()
 
 
-def _wait(child, asked):
-    """Wait for child to exit. When cck asks (asked fills) while it runs, stop it and
-    return (argv, cwd) to run next; None when it exits on its own (or cannot be
-    resumed: then it is left running)."""
-    nxt = None
+def _send(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _wait(child, asked, err):
+    """Wait for child to exit (child.returncode set). When cck asks while it runs,
+    SIGINT it until it exits and return (argv, cwd) to run next; None when it exits
+    on its own, or has not stopped GIVE_UP seconds after the first SIGINT."""
+    nxt, since, last = None, 0.0, None
     while True:
         try:
-            child.wait(timeout=POLL)
+            pid, st = os.waitpid(child.pid, os.WNOHANG | os.WUNTRACED)
+        except ChildProcessError:
+            child.returncode = 1
+            return None
+        if pid and os.WIFSTOPPED(st):
+            # claude stopped itself (Ctrl-Z): stop too, so the shell gets the terminal
+            # back; at fg go on together
+            os.kill(os.getpid(), signal.SIGSTOP)
+            _send(child.pid, signal.SIGCONT)
+            continue
+        if pid:
+            child.returncode = -os.WTERMSIG(st) if os.WIFSIGNALED(st) \
+                else os.WEXITSTATUS(st)
             return nxt
-        except subprocess.TimeoutExpired:
-            pass
-        if asked and nxt is None:
+        now = time.monotonic()
+        if asked:
             del asked[:]
-            r = remote.resume_command(child.pid, session_id_of(child.pid))
-            if isinstance(r, str):
-                sys.stderr.write("cck: cannot restart claude: %s\n" % r)
-                continue
-            nxt = r
-            try:
-                child.send_signal(signal.SIGINT)
-            except OSError:
-                pass
+            if nxt is None:
+                nxt = remote.take_wrap_request(os.getpid(), child.pid)
+                if isinstance(nxt, str):
+                    err.write("\ncck: not restarted: %s\n" % nxt)
+                    nxt = None
+                since, last = now, None
+        if nxt and now - since > GIVE_UP:
+            err.write("\ncck: claude did not stop; restart cancelled\n")
+            nxt = None
+        elif nxt and (last is None or now - last >= PRESS_EVERY):
+            _send(child.pid, signal.SIGINT)
+            last = now
+        time.sleep(POLL)
 
 
 def _exit_code(rc):
@@ -96,4 +155,3 @@ def _exit_code(rc):
 
 if __name__ == "__main__":   # pragma: no cover
     sys.exit(main(sys.argv[1:]))
-

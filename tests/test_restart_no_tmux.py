@@ -1,6 +1,7 @@
 """Restarting sessions outside tmux: a claude run by cck claude (the wrapper restarts it
 in its own terminal on SIGUSR1) and a remote-control started from a shell (moved to a
 new tmux session, which is made before anything is stopped)."""
+import io
 import json
 import os
 import signal
@@ -219,6 +220,24 @@ class MovePlanTest(FakeProc):
         self.assertFalse(os.path.exists(f))
 
 
+class WrapperGiveUpTest(unittest.TestCase):
+    def test_claude_that_does_not_stop_drops_the_restart(self):
+        from cck import wrap
+        child = subprocess.Popen([sys.executable, "-c", "import signal,time\n"
+                                  "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                                  "time.sleep(3)"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        time.sleep(0.5)   # its SIGINT handler is set
+        err = io.StringIO()
+        with mock.patch.object(wrap, "GIVE_UP", 0.6), mock.patch.object(wrap, "PRESS_EVERY", 0.2), \
+                mock.patch.object(remote, "take_wrap_request",
+                                  return_value=(["claude", "--resume", SID], "/")):
+            nxt = wrap._wait(child, [True], err)
+        self.assertIsNone(nxt)   # it exited later on its own: no restart
+        self.assertEqual(child.returncode, 0)
+        self.assertIn("restart cancelled", err.getvalue())
+
+
 FAKE_CLAUDE = textwrap.dedent("""\
     import json, os, signal, sys, time
     log, home = os.environ["FAKE_LOG"], os.environ["HOME"]
@@ -226,12 +245,24 @@ FAKE_CLAUDE = textwrap.dedent("""\
         print("Options:")
         print("  -r, --resume [value]                  Resume a conversation")
         print("  --model <model>                       Model")
+        print("Commands:")
+        print("  mcp                                   MCP servers")
+        print("  remote-control [options]              Remote control")
+        print("  plugin|plugins                        Plugins")
         sys.exit(0)
     d = os.path.join(home, ".claude", "sessions")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "%d.json" % os.getpid()), "w") as f:
         json.dump({"pid": os.getpid(), "sessionId": "SID"}, f)
-    signal.signal(signal.SIGINT, lambda *a: sys.exit(0))
+    ignore = [int(os.environ.get("FAKE_IGNORE", "0"))]   # SIGINTs before it exits
+    def on_int(*a):
+        if ignore[0] > 0:
+            ignore[0] -= 1
+            with open(log + ".int", "a") as f:
+                f.write("ignored\\n")
+            return
+        sys.exit(0)
+    signal.signal(signal.SIGINT, on_int)
     with open(log, "a") as f:
         f.write(json.dumps([os.getpid(), os.getppid(), sys.argv[1:],
                             os.environ.get("CCK_WRAPPER"), os.getcwd()]) + "\\n")
@@ -257,15 +288,30 @@ class WrapperRunTest(unittest.TestCase):
         self.log = os.path.join(self.d, "log")
         self.work = os.path.join(self.d, "work")
         os.makedirs(self.work)
-        env = dict(os.environ, HOME=self.d, FAKE_LOG=self.log,
-                   PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
-        env.pop("CCK_CLAUDE_BIN", None)
-        self.wrapper = subprocess.Popen(
-            [sys.executable, os.path.join(ROOT, "bin", "cck"), "claude", "--model", "opus",
-             "hello"], cwd=self.work, env=env, stderr=subprocess.PIPE, text=True)
+        self.env = dict(os.environ, HOME=self.d, FAKE_LOG=self.log,
+                        PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        self.env.pop("CCK_CLAUDE_BIN", None)
+        self.env.pop("CCK_WRAPPER", None)
+        self.wrapper = None
         self.addCleanup(self._stop)
 
+    def start(self, *argv, **env):
+        self.wrapper = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "bin", "cck"), "claude", *argv],
+            cwd=self.work, env=dict(self.env, **env), stderr=subprocess.PIPE, text=True)
+        return self.wrapper
+
+    def ask(self, claude_pid, argv, wrapper=None):
+        """What cck does at y: the request file, then SIGUSR1."""
+        wrapper = wrapper or self.wrapper.pid
+        with mock.patch.dict(os.environ, {"HOME": self.d}):
+            remote._write_private({"pid": claude_pid, "argv": argv, "cwd": self.work,
+                                   "time": time.time()}, "wrap-%d.json" % wrapper)
+        os.kill(wrapper, signal.SIGUSR1)
+
     def _stop(self):
+        if self.wrapper is None:
+            return
         if self.wrapper.poll() is None:
             self.wrapper.kill()
             self.wrapper.wait()
@@ -288,27 +334,71 @@ class WrapperRunTest(unittest.TestCase):
                 return out
             time.sleep(0.05)
 
-    def test_sigusr1_resumes_in_place_and_a_normal_exit_ends_it(self):
+    def test_sigusr1_runs_the_asked_command_in_place_and_a_normal_exit_ends_it(self):
+        self.start("--model", "opus", "hello", FAKE_IGNORE="1")
         first = self.runs(1)[0]
         self.assertEqual(first[1:4], [self.wrapper.pid, ["--model", "opus", "hello"],
                                       str(self.wrapper.pid)])
-        os.kill(self.wrapper.pid, signal.SIGUSR1)
+        self.ask(first[0], ["claude", "--model", "opus", "--resume", SID])
         second = self.runs(2)[1]
         self.assertEqual(second[2], ["--model", "opus", "--resume", SID])
+        with open(self.log + ".int") as f:   # pressed again after the first was ignored
+            self.assertEqual(f.read().count("ignored"), 1)
         self.assertEqual(second[1], self.wrapper.pid)
         self.assertEqual(os.path.realpath(second[4]), os.path.realpath(self.work))
-        # the user quits: no restart, the wrapper exits with claude's code
+        # the user quits: no restart, the wrapper exits with claude's code (this
+        # stand-in ignores its first SIGINT too)
+        os.kill(second[0], signal.SIGINT)
+        time.sleep(0.3)
         os.kill(second[0], signal.SIGINT)
         self.assertEqual(self.wrapper.wait(timeout=10), 0)
         self.assertIn("cck: restarting claude:", self.wrapper.stderr.read())
         self.assertEqual(len(self.runs()), 2)
 
+    def test_request_for_another_claude_is_ignored(self):
+        self.start()
+        first = self.runs(1)[0]
+        self.ask(first[0] + 99999, ["claude", "--resume", SID])
+        time.sleep(1)
+        self.assertEqual(len(self.runs()), 1)
+        os.kill(first[0], signal.SIGINT)   # the user quits: nothing pending
+        self.assertEqual(self.wrapper.wait(timeout=10), 0)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertIn("not restarted", self.wrapper.stderr.read())
+
+    def test_sigusr1_without_a_request_does_nothing(self):
+        self.start()
+        first = self.runs(1)[0]
+        os.kill(self.wrapper.pid, signal.SIGUSR1)
+        time.sleep(1)
+        self.assertIsNone(self.wrapper.poll())
+        self.assertEqual(len(self.runs()), 1)
+        os.kill(first[0], signal.SIGKILL)
+
+    def test_remote_control_and_print_run_claude_directly(self):
+        for argv in (["remote-control", "--name", "x"], ["-p", "hi"]):
+            w = self.start(*argv)
+            run = self.runs(len(self.runs()) + 1)[-1]
+            self.assertEqual(run[0], w.pid)    # exec: claude is the wrapper's process
+            self.assertIsNone(run[3])          # and not restartable as wrapped
+            os.kill(run[0], signal.SIGKILL)
+            w.wait(timeout=10)
+            w.stderr.close()
+        self.wrapper = None
+
+    def test_cck_claude_run_by_its_own_claude_refuses(self):
+        w = self.start(CCK_WRAPPER=str(os.getpid()))
+        self.assertEqual(w.wait(timeout=10), 127)
+        self.assertEqual(self.runs(timeout=0), [])
+
     def test_claude_ended_by_a_signal_ends_the_wrapper_the_same_way(self):
+        self.start()
         first = self.runs(1)[0]
         os.kill(first[0], signal.SIGTERM)
         self.assertEqual(self.wrapper.wait(timeout=10), -signal.SIGTERM)
 
     def test_ctrl_c_to_the_group_does_not_end_the_wrapper(self):
+        self.start()
         self.runs(1)
         os.kill(self.wrapper.pid, signal.SIGINT)   # as the terminal sends it to both
         time.sleep(0.5)

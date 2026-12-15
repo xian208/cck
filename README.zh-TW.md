@@ -120,7 +120,8 @@ claude --permission-mode auto  # 用法和原本一樣
 ```
 
 `cck claude` 在同一個終端機執行 claude 並等它結束。cck 要重啟時，它會停掉 claude，
-在同一個終端機、同一個資料夾用 `--resume` 再開一次：
+在同一個終端機、同一個資料夾用 `--resume` 再開一次。其他用法（`claude remote-control`、
+`claude -p`、`claude mcp` 這類子指令）會直接執行 claude，和沒設 alias 一樣：
 
 ```
 cck: restarting claude: /home/you/.local/bin/claude --permission-mode auto --resume 1a2b3c4d-…
@@ -129,7 +130,8 @@ cck: restarting claude: /home/you/.local/bin/claude --permission-mode auto --res
 從 shell 開、不在 tmux 裡的 `claude remote-control`，重啟時會搬進一個新的 tmux
 session，名稱是 `cck-<它的 --name>`，資料夾和環境變數都不變。原本的終端機回到
 shell，並顯示它搬到哪裡；用 `tmux attach -t cck-myapp`（或在 cck 按 `t`）就能看到。
-之後的重啟都在那個 tmux session 裡進行。
+之後的重啟都在那個 tmux session 裡進行。用 shell 迴圈開的 remote-control
+（`while :; do claude remote-control; done`）會被迴圈再開一次，請先停掉迴圈。
 
 ## 限制
 

@@ -332,23 +332,37 @@ def restart_plan(pid, tmux, session_id=None):
         return _claude_plan(pid, tmux, session_id)
     if not isinstance(tmux, str) or "%" not in tmux:
         return _move_plan(bridge)
-    pane = "%" + tmux.rsplit("%", 1)[1]
-    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
-    if not shell or not shell.isdigit() or _stat_field(bridge["pid"], 4) != int(shell):
+    pane, shell = _pane_shell(tmux, bridge["pid"])
+    if shell is None:
         return "its remote-control is not the command of tmux pane %s" % pane
     argv = _read_cmdline(bridge["pid"])
     cwd = _read_cwd(bridge["pid"])
     if not argv or cwd is None:
         return "its remote-control cannot be read"
-    return {"pid": bridge["pid"], "argv": argv, "cwd": cwd, "pane": pane, "shell": int(shell),
+    return {"pid": bridge["pid"], "argv": argv, "cwd": cwd, "pane": pane, "shell": shell,
             "kind": "bridge", "via": "tmux"}
 
 
-def _read_cwd(pid):
+def _pane_shell(tmux, pid):
+    """(pane "%4" of tmux "0:@3.%4", the pid of its shell when that is pid's parent,
+    else None)."""
+    pane = "%" + tmux.rsplit("%", 1)[1]
+    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    if not shell or not shell.isdigit() or _stat_field(pid, 4) != int(shell):
+        return pane, None
+    return pane, int(shell)
+
+
+def _proc_link(pid, *parts):
+    """Where /proc/<pid>/<parts> points (cwd, fd/0), or None."""
     try:
-        return os.readlink(os.path.join(PROC_DIR, str(pid), "cwd"))
+        return os.readlink(os.path.join(PROC_DIR, str(pid), *parts))
     except OSError:
         return None
+
+
+def _read_cwd(pid):
+    return _proc_link(pid, "cwd")
 
 
 def _read_environ(pid):
@@ -393,13 +407,12 @@ def _move_plan(bridge):
     if not _stat_field(pid, 7) or _stat_field(pid, 5) != pid or _stat_field(pid, 8) != pid:
         return "its remote-control does not run in tmux, and was not started from a " \
                "terminal's shell"
+    if _state(pid) == "T":
+        return "its remote-control is stopped (Ctrl-Z): fg it first"
     argv, cwd = _read_cmdline(pid), _read_cwd(pid)
     if not argv or cwd is None or _read_environ(pid) is None:
         return "its remote-control cannot be read"
-    try:
-        tty = os.readlink(os.path.join(PROC_DIR, str(pid), "fd", "0"))
-    except OSError:
-        tty = None
+    tty = _proc_link(pid, "fd", "0")
     return {"pid": pid, "argv": argv, "cwd": cwd, "kind": "bridge", "via": "move",
             "session": tmux_name(bridge.get("name")),
             "tty": tty if isinstance(tty, str) and tty.startswith("/dev/pts/") else None}
@@ -434,19 +447,30 @@ def _claude_plan(pid, tmux, session_id):
     if wrapper is not None:
         return {"pid": pid, "argv": argv, "cwd": cwd, "kind": "claude", "via": "wrapper",
                 "wrapper": wrapper}
-    pane = "%" + tmux.rsplit("%", 1)[1]
-    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
-    if not shell or not shell.isdigit() or _stat_field(pid, 4) != int(shell):
+    pane, shell = _pane_shell(tmux, pid)
+    if shell is None:
         return "it is not the command typed into tmux pane %s" % pane
-    return {"pid": pid, "argv": argv, "cwd": cwd, "pane": pane, "shell": int(shell),
+    return {"pid": pid, "argv": argv, "cwd": cwd, "pane": pane, "shell": shell,
             "kind": "claude", "via": "tmux"}
 
 
+def _state(pid):
+    """The state letter of process pid (R, S, T stopped, Z zombie...), None when gone,
+    "" when unreadable."""
+    try:
+        with open(os.path.join(PROC_DIR, str(pid), "stat"), "rb") as f:
+            raw = f.read(4096)
+    except OSError:
+        return "" if os.path.isdir(os.path.join(PROC_DIR, str(pid))) else None
+    return (raw[raw.rfind(b")") + 1:].split()[:1] or [b""])[0].decode("ascii", "replace")
+
+
 def _running(pid):
-    return os.path.exists(os.path.join(PROC_DIR, str(pid)))
+    """Is process pid there and not a zombie (exited, its parent has not reaped it yet)?"""
+    return _state(pid) not in (None, "Z")
 
 
-def _stop(pid, press, wait, every, what):
+def _stop(pid, press, wait, every, what, tail="nothing started"):
     """press() (None, or what went wrong) until process pid is gone: at once, then each
     every seconds. None, or what went wrong."""
     end = time.monotonic() + wait
@@ -454,7 +478,7 @@ def _stop(pid, press, wait, every, what):
     while first or _running(pid):
         now = time.monotonic()
         if now > end:
-            return "%s did not stop within %d s; nothing started" % (what, wait)
+            return "%s did not stop within %d s; %s" % (what, wait, tail)
         if first or now >= again:
             first = False
             err = press()
@@ -505,10 +529,7 @@ def _restart_in_pane(plan, wait):
 
 def _type_command(plan, what):
     """Type plan's command (cd first when the pane's shell is elsewhere) into its pane."""
-    try:
-        here = os.readlink(os.path.join(PROC_DIR, str(plan["shell"]), "cwd"))
-    except OSError:
-        here = None
+    here = _read_cwd(plan["shell"])
     cmd = " ".join(shlex.quote(a) for a in plan["argv"])
     if here != plan["cwd"]:
         cmd = "cd %s && %s" % (shlex.quote(plan["cwd"]), cmd)
@@ -518,19 +539,69 @@ def _type_command(plan, what):
     return None
 
 
+def _wrap_request_path(wrapper):
+    return os.path.join(_private_dir(), "wrap-%d.json" % wrapper)
+
+
+def take_wrap_request(wrapper, child=None):
+    """For cck claude (pid wrapper): (argv, cwd) cck asked it to run in place of its
+    claude child, removed; None when there is none; why not, when it is not for child
+    or too old (a cck that died after writing it)."""
+    try:
+        path = _wrap_request_path(wrapper)
+    except OSError:
+        return None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    finally:
+        _unlink(path)
+    ok = isinstance(data, dict) and isinstance(data.get("argv"), list) and data["argv"] \
+        and all(isinstance(a, str) for a in data["argv"]) and isinstance(data.get("cwd"), str)
+    if not ok or data.get("pid") != child:
+        return "the request is not for this claude"
+    if not isinstance(data.get("time"), (int, float)) or abs(time.time() - data["time"]) > 30:
+        return "the request is too old"
+    return data["argv"], data["cwd"]
+
+
+def _write_private(data, name=None):
+    """data as JSON in a new 0600 file in cck's restart folder (named name, else a new
+    name): its path. OSError when it cannot."""
+    fd, tmp = tempfile.mkstemp(prefix="launch-", suffix=".json", dir=_private_dir())
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        if name:
+            os.replace(tmp, os.path.join(os.path.dirname(tmp), name))
+            return os.path.join(os.path.dirname(tmp), name)
+    except OSError:
+        _unlink(tmp)
+        raise
+    return tmp
+
+
 def _restart_wrapped(plan, wait):
-    """Ask cck claude (SIGUSR1) to stop its claude and run it again with --resume; done
-    once the old claude is gone and the wrapper runs a new one."""
+    """Hand cck claude the command to run (plan's, as the question showed it) and ask it
+    (SIGUSR1) to stop its claude and run that; done once the old claude is gone and the
+    wrapper runs a new one."""
     wrapper, pid = plan["wrapper"], plan["pid"]
     if wrapper_of(pid) != wrapper:
         return "it no longer runs under cck claude; nothing done"
     try:
+        req = _write_private({"pid": pid, "argv": plan["argv"], "cwd": plan["cwd"],
+                              "time": time.time()}, "wrap-%d.json" % wrapper)
         os.kill(wrapper, signal.SIGUSR1)
     except OSError as e:
+        _unlink(_wrap_request_path(wrapper))
         return "cck claude could not be asked to restart it (%s)" % e.strerror
-    err = _stop(pid, lambda: None, wait, wait + 1, "claude")
+    err = _stop(pid, lambda: None, wait, wait + 1, "claude",
+                tail="cck claude cancelled the restart")
     if err:
-        return err.replace("nothing started", "cck claude did not stop it")
+        _unlink(req)
+        return err
     end = time.monotonic() + 10
     while time.monotonic() < end:
         if not _running(wrapper):
@@ -541,10 +612,23 @@ def _restart_wrapped(plan, wait):
     return "claude stopped, but cck claude did not start it again within 10 s"
 
 
+PRIVATE_KEEP = 600   # s: a file left there longer (cck or a pane died) is removed
+
+
 def _private_dir():
+    """cck's restart folder (0700), with files older than PRIVATE_KEEP removed: a
+    launch file holds a whole environment."""
     d = os.path.join(sources.cache_dir(), "restart")
     os.makedirs(d, mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
+    now = time.time()
+    for name in os.listdir(d):
+        path = os.path.join(d, name)
+        try:
+            if now - os.lstat(path).st_mtime > PRIVATE_KEEP:
+                os.unlink(path)
+        except OSError:
+            pass
     return d
 
 
@@ -557,11 +641,8 @@ def _restart_moved(plan, wait):
     if env is None:
         return "its remote-control cannot be read; nothing done"
     env = {k: v for k, v in env.items() if k not in TERMINAL_VARS}
-    try:
-        d = _private_dir()
-        fd, launch = tempfile.mkstemp(prefix="launch-", suffix=".json", dir=d)
-        with os.fdopen(fd, "w") as f:   # 0600: the environment may hold secrets
-            json.dump({"env": env, "cwd": plan["cwd"]}, f)
+    try:   # 0600: the environment may hold secrets; never on a command line
+        launch = _write_private({"env": env, "cwd": plan["cwd"]})
     except OSError as e:
         return "cck could not save its environment (%s); nothing done" % e.strerror
     name = plan.get("session")
