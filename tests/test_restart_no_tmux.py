@@ -230,15 +230,22 @@ class MovePlanTest(FakeProc):
         self.assertFalse(os.path.exists(self.launch))
         self.assertNotIn("send-keys", [c[0] for c in calls])
 
+    def test_launcher_runs_isolated(self):
+        _, calls, _ = self.run_move()
+        new = next(c for c in calls if c[0] == "new-session")
+        self.assertEqual(new[-5:-2], (sys.executable, "-I", "-c"))
+
     def test_launcher_runs_the_shell_with_the_saved_environment(self):
         d = self.enterContext(tempfile.TemporaryDirectory())
         f = os.path.join(d, "l.json")
         with open(f, "w") as fh:
             json.dump({"env": {"SHELL": "/usr/bin/env", "KEEP": "1", "PATH": os.environ.get(
                 "PATH", "/usr/bin:/bin")}, "cwd": d}, fh)
-        out = subprocess.run([sys.executable, "-c", remote.LAUNCH, f], capture_output=True,
+        with open(os.path.join(d, "json.py"), "w") as fh:   # the project's, not the stdlib
+            fh.write("raise SystemExit('imported from the folder')\n")
+        out = subprocess.run([sys.executable, "-I", "-c", remote.LAUNCH, f], capture_output=True,
                              text=True, timeout=10, check=True,
-                             env={"TMUX": "/tmp/t,1,0", "TMUX_PANE": "%9", "TERM": "tmux",
+                             cwd=d, env={"TMUX": "/tmp/t,1,0", "TMUX_PANE": "%9", "TERM": "tmux",
                                   "OTHER": "no"})
         env = dict(ln.split("=", 1) for ln in out.stdout.splitlines() if "=" in ln)
         self.assertEqual((env.get("KEEP"), env.get("TMUX_PANE"), env.get("TERM")),

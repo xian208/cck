@@ -702,7 +702,9 @@ def _restart_moved(plan, wait):
         name = None   # taken: tmux picks one
     out = _tmux("new-session", "-d", "-P", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}",
                 "-c", plan["cwd"], *(("-s", name) if name else ()),
-                sys.executable, "-c", LAUNCH, launch)
+                # -I: the pane starts in the remote-control's folder, whose json.py
+                # (or os.py) must not be imported by the launcher
+                sys.executable, "-I", "-c", LAUNCH, launch)
     parts = (out or "").split("\t")
     if len(parts) != 3 or not parts[2].isdigit():
         _unlink(launch)
