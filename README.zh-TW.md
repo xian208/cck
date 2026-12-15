@@ -70,6 +70,25 @@ cck
 也有適合寫腳本的指令，例如 `cck sessions` 和 `cck tokens`，其中許多支援 `--json`。
 `cck --help` 會列出全部指令。
 
+### 不開畫面也能做
+
+下面這些指令做的事和 `A`、`o` 一樣，適合寫進 script，或請 Claude 幫你執行。每個都會先列出
+要做什麼、問你 `y`；加 `--yes` 不問，`--dry-run` 只列出不執行，`--json` 輸出 JSON。
+
+```
+cck restart                    # 和 A 一樣：重開所有空閒、標著 ! 的 session
+cck restart docs               # 只看名稱或資料夾含 docs 的 session
+cck skill off brainstorming    # 在這個資料夾關掉一個 skill
+cck skill on brainstorming     # 再打開
+cck mcp off github             # 在這個資料夾關掉一個 MCP server
+cck mcp on github --yes        # 再打開，不問
+```
+
+結束代碼：完成或沒事可做是 0；有東西失敗、改不了，或你回答 no 是 1；需要問你、但不在終端機
+執行時是 2（加 `--yes`）。plugin 裡的 skill 不能單獨關掉，要用 `claude plugin disable`
+關掉整個 plugin。不開畫面更新 plugin：`claude plugin marketplace update`、
+`claude plugin update <名稱>`，再 `cck restart`。
+
 ## 它會改動什麼
 
 只是瀏覽，不會改動 Claude Code 的設定。下面這些操作才會改動，而且都會先問你：
@@ -77,11 +96,11 @@ cck
 | 操作 | 改動的內容 |
 |---|---|
 | 在 plugin 上按 `o` | Claude Code 的設定，透過 `claude plugin enable` / `disable` |
-| 在 skill 上按 `o` | 專案的 `.claude/settings.local.json` |
-| 在 MCP server 上按 `o` | `~/.claude.json`，只影響那個資料夾 |
+| 在 skill 上按 `o`，或 `cck skill on/off` | 專案的 `.claude/settings.local.json` |
+| 在 MCP server 上按 `o`，或 `cck mcp on/off` | `~/.claude.json`，只影響那個資料夾 |
 | 在 plugin 上按 `u` | 更新它，透過 `claude plugin update` |
 | 在 session 上按 `R` | 停止後重新啟動，對話會保留 |
-| 按 `A` | 同上，套用到所有空閒、標著 `!` 的 session（忙碌中的會跳過） |
+| 按 `A` 或 `cck restart` | 同上，套用到所有空閒、標著 `!` 的 session（忙碌中的會跳過） |
 | 在 Disk usage 按 `x` | **永久刪除**選取的資料 |
 | 在 remote-control session 上按 `p` | 儲存一份設定組合，也可以加進專案的 `.claude/settings.local.json` |
 
@@ -95,7 +114,7 @@ session。如果資料夾還沒有被你信任，又有自己的 Claude 設定�
 
 - 為 Linux 設計。在 macOS 上找不到 remote-control session，也不能重啟 session，因為這些功能需要
   `/proc`；其他功能沒有測試過。
-- 按 `t`、`R` 或 `A`，需要 session 在 tmux 裡執行。
+- 按 `t`、`R`、`A` 或執行 `cck restart`，需要 session 在 tmux 裡執行。
 - cck 讀取的檔案，有些不是 Claude Code 公開保證的格式。Claude Code 更新後，部分數值可能會顯示
   `unknown`。
 

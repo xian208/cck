@@ -219,6 +219,11 @@ class LiveTmuxRegressionTest(SharedHomeApp, unittest.TestCase):
         for ln in tui.wrap("         " + "abc/" * 20, 30)[1:]:
             self.assertTrue(ln.startswith("         "), ln)
         self.assertEqual(tui.wrap("x ~/a-b-c-d-e-f", 14), ["x", "~/a-b-c-d-e-f"])
+        # wide (CJK) characters count two columns: wrapped, not cut with …
+        text = "Still checking: 模型的即時性, 專案移至 目錄 (pressing A again later includes them)"
+        lines = tui.wrap(text, 40)
+        self.assertTrue(all(tui.dwidth(x) <= 40 for x in lines), lines)
+        self.assertEqual(" ".join(lines), text)
 
     def test_explain_values_are_json_spelling(self):
         self.assertEqual(tui._value_text(True), "true")

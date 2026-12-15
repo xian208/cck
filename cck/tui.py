@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 
-from . import disk, mcpswitch, profiles, remote, resolve, sources
+from . import disk, mcpswitch, profiles, remote, resolve, restarts, sources, switchcmd
 from . import inventory as invmod
 from .model import (
     DIFF_ADD,
@@ -201,6 +201,11 @@ HELP_TEXT = [
     "                      claude typed there runs as claude --resume <id>",
     "                      (conversations stay) with skills, MCP and settings",
     "                      read again; asks for y, all idle",
+    "  A                   R for every idle session marked !, after one y",
+    "  Without this screen the same, after y (--yes: no question, --dry-run:",
+    "  only the list): cck restart (A), cck skill on|off NAME and",
+    "  cck mcp on|off NAME (o on a skill or MCP server, in the current",
+    "  folder or --dir)",
     "  x in Disk usage     deletes the row for good; only y deletes",
     "  p on a remote-      shows a profile; y or c saves it in",
     "    control row       ~/.config/cck/profiles/, and y also adds it to",
@@ -681,9 +686,25 @@ def wrap(text, width):
             indent = " " * len(DECIDES)   # continuation of a deciding explain row
         if dwidth(indent) > width // 2:
             indent = ""
-        out.extend(textwrap.wrap(para, width, subsequent_indent=indent,
-                                 break_on_hyphens=False) or [""])
+        out.extend(_wrap_cols(para, width, indent))
     return [fit(x, width).rstrip() for x in out]
+
+
+def _wrap_cols(para, width, indent):
+    """textwrap.wrap by display columns (a CJK character takes two), never at hyphens."""
+    lines = textwrap.wrap(para, width, subsequent_indent=indent, break_on_hyphens=False)
+    if all(dwidth(x) <= width for x in lines):
+        return lines or [""]
+    lead = para[:len(para) - len(para.lstrip(" "))]
+    out, cur = [], lead
+    for word in para.split():
+        trial = cur + (" " if cur.strip() else "") + word
+        if dwidth(trial) <= width or not cur.strip():
+            cur = trial
+        else:
+            out.append(cur)
+            cur = indent + word
+    return out + [cur]
 
 
 def clean_lines(text):
@@ -3679,36 +3700,18 @@ class App:
 
     def _restart_group(self, s):
         """(restart plan of s, the sessions it restarts), or why it cannot."""
-        plan = remote.restart_plan(s.pid, s.tmux, s.session_id)
-        if isinstance(plan, str):
-            return plan
-        under = [x for x in (self.sessions if isinstance(self.sessions, list) else [])
-                 if x is not s and isinstance(x.pid, int)
-                 and (remote.bridge_of(x.pid) or {}).get("pid") == plan["pid"]]
-        return plan, [s] + under
+        return restarts.group(s, self.sessions)
 
     @staticmethod
     def _restart_entry(plan, under):
         """A plan for _do_restarts: names, and the conversations to find idle again at y."""
-        return dict(plan, names=", ".join(resolve.session_display(x) for x in under),
-                    sids=[x.session_id for x in under])
+        return restarts.entry(plan, under)
 
     def _do_restarts(self, plans):
         """y: restart each plan whose sessions are all still idle, one after another."""
-        now = {x.session_id: x for x in (self.sessions if isinstance(self.sessions, list)
-                                         else [])}
-        ok, out = [], []
-        for pl in plans:
-            busy = [x for x in (now.get(i) for i in pl["sids"]) if x and x.state != "idle"]
-            if busy:
-                out.append("%s is %s now: not restarted" % (
-                    resolve.session_display(busy[0]), unk(busy[0].state) or busy[0].state))
-                continue
-            err = remote.restart(pl)
-            if err:
-                out.append("%s: %s" % (pl["names"], err))
-            else:
-                ok.append(pl["names"])
+        done = restarts.run(plans, lambda: self.sessions)   # the list as it is now
+        ok = [pl["names"] for pl, err in done if err is None]
+        out = [err for _, err in done if err is not None]
         self.status = "; ".join(
             (["restarted %s: back in a few seconds" % ", ".join(ok)] if ok else []) + out)
 
@@ -3741,87 +3744,27 @@ class App:
         self.overlay = ("restart " + names, lines)
         self.session_restart_plan = [self._restart_entry(plan, under)]
 
-    def restart_reasons(self, s):
-        """Why session s needs a restart ('adds 2 skills', '2.1.346 → 2.1.347'): [] when
-        it does not, None while its skill diff is still being made."""
-        p = s.pending if self.details is not None else UNKNOWN   # as the ! marks
-        out = []
-        if isinstance(p, dict):
-            add, drop = p.get(DIFF_ADD) or 0, p.get(DIFF_REMOVE) or 0
-            if add or drop:
-                out.append(restart_words(add, drop, agents=s.pending_agents)[len("restart "):])
-        mcp = (getattr(s, "mcp_restart", None) or []) if isinstance(p, dict) else []
-        if mcp:
-            out.append("drops " + _plural(len(mcp), "MCP server"))
-        up = resolve.version_update(s.version)
-        if up:
-            out.append(up)
-        if not out and not isinstance(p, dict):
-            return None
-        return out
-
     def _restart_needed(self):
         """The listed sessions a restart would change (the ! ones)."""
-        return [x for x in (self.sessions if isinstance(self.sessions, list) else [])
-                if self.restart_reasons(x)]
+        return restarts.needed(self.sessions, loading=self.details is None)
 
     def _ask_restart_all(self):
         """A: restart every idle session a restart would change, after y."""
-        sessions = self.sessions if isinstance(self.sessions, list) else []
-        need = self._restart_needed()
-        if not need:
-            checking = [x for x in sessions if self.restart_reasons(x) is None]
+        p = restarts.plan_all(self.sessions, self.details is None)
+        if not p["need"]:
             self.status = ("no session needs a restart" + (
-                " (still checking %d)" % len(checking) if checking else ""))
+                " (still checking %d)" % len(p["checking"]) if p["checking"] else ""))
             return
-        plans, rows, busy, cannot, seen = [], [], [], [], set()
-        name = resolve.session_display
-        for s in need:
-            if id(s) in seen:
-                continue
-            group = self._restart_group(s)
-            if isinstance(group, str):
-                cannot.append("%s (%s)" % (name(s), group))
-                continue
-            plan, under = group
-            seen.update(id(x) for x in under)
-            b = ["%s (%s)" % (name(x), unk(x.state) or x.state)
-                 for x in under if x.state != "idle"]
-            if b:
-                busy += b
-                continue
-            for x in under:
-                why = self.restart_reasons(x)
-                rows.append((name(x), " · ".join(why)) if why else
-                            ("  + %s (same remote-control)" % name(x), ""))
-            plans.append(self._restart_entry(plan, under))
-        checking = [name(x) for x in sessions
-                    if id(x) not in seen and self.restart_reasons(x) is None]
-        if not plans:
+        if not p["plans"]:
             self.status = "nothing restarted: " + "; ".join(
-                (["busy: " + ", ".join(busy)] if busy else [])
-                + (["cannot restart: " + ", ".join(cannot)] if cannot else []))
+                (["busy: " + ", ".join(p["busy"])] if p["busy"] else [])
+                + (["cannot restart: " + ", ".join(p["cannot"])] if p["cannot"] else []))
             return
-        n = sum(1 for _, why in rows if why)
-        w = max((dwidth(a) for a, why in rows if why), default=0)
-        lines = ["Restart %s?" % _plural(n, "session"), ""]
-        lines += ["  " + (a + " " * (w - dwidth(a)) + "  " + why if why else a)
-                  for a, why in rows]
-        lines.append("")
-        if busy:
-            lines += wrap("Skipped, busy: " + ", ".join(busy), 70)
-        if cannot:
-            lines += wrap("Skipped, cannot restart: " + ", ".join(cannot), 70)
-        if checking:
-            lines += wrap("Still checking: %s (pressing A again later includes %s if %s "
-                          "a restart)" % (", ".join(checking),
-                                          "it" if len(checking) == 1 else "them",
-                                          "it needs" if len(checking) == 1 else "they need"),
-                          70)
-        lines += ([""] if busy or cannot or checking else []) + [
+        lines = restarts.lines(p)
+        lines += ([""] if p["busy"] or p["cannot"] or p["checking"] else []) + [
             "y restart   any other key: cancel"]
         self.overlay = ("restart sessions", lines)
-        self.session_restart_plan = plans
+        self.session_restart_plan = p["plans"]
 
     def _tab(self):
         self.focus = "right" if self.focus == "left" else "left"
@@ -4429,28 +4372,8 @@ class App:
                           "enable" if on else "disable", scope))
             return it
         if n.kind == "server":
-            if off_now is UNKNOWN:
-                return ("mcp", n.name, "~/.claude.json cannot be read here")
-            switch, origin = resolve.mcp_switch_name(n.target), n.target[1]
-            it.update(kind="mcp", switch=switch, connector=origin == resolve.MCP_CONNECTOR,
-                      where="~/.claude.json disabledMcpServers")
-            if origin.startswith("plugin ") and not on:
-                it["note"] = ("only %s, this server of the plugin %s; for the whole plugin "
-                              "(its skills too) press o on the plugin row" % (
-                                  switch, origin[len("plugin "):]))
-            return it
-        plan = resolve.skill_switch_plan(n.target, d, on, layers)
-        if plan is None:
-            return ("skill", n.name, ".claude/settings.local.json here cannot be read")
-        if not on:
-            where = ".claude/settings.local.json skillOverrides"
-        elif plan["how"] == "delete":
-            where = 'settings.local.json: remove "off"'
-        else:
-            where = 'settings.local.json: set "on" (beats %s settings)' % plan["layer"]
-            it["note"] = "the %s settings turn it off too, or cannot be read" % plan["layer"]
-        it.update(kind="skill", plan=plan, where=where)
-        return it
+            return switchcmd.server_item(it, n, on, off_now)
+        return switchcmd.skill_item(it, n, on, d, layers)
 
     def _ask_batch(self, pairs, scope=None, cannot=None, undo=False, notes=(),
                    scopes=None):

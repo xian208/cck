@@ -8,7 +8,17 @@ import shlex
 import shutil
 import sys
 
-from . import __version__, disk, profiles, remote, resolve, sources, tui
+from . import (
+    __version__,
+    disk,
+    profiles,
+    remote,
+    resolve,
+    restartcmd,
+    sources,
+    switchcmd,
+    tui,
+)
 from .model import DIFF_UNEXPLAINED, LAYER_BUNDLED, NOT_TRUSTED, UNKNOWN, ContextStart
 from .sources import _plural
 
@@ -453,6 +463,8 @@ MCP_NOTE = ("auth: Claude Code's own cache (~/.claude/mcp-needs-auth-cache.json)
 
 
 def cmd_mcp(args, out):
+    if args.action is not None:
+        return switchcmd.mcp_main(args, out)
     d = os.path.abspath(args.dir)
     transcript = sources.latest_transcript(d)
     rows = resolve.mcp_table(d, transcript=transcript)
@@ -934,6 +946,8 @@ def build_parser():
     dir_arg = (("--dir",), dict(default=argparse.SUPPRESS,
                                 help="directory to inspect (default: the current directory)"))
     flag = dict(action="store_true")
+    change = ((("--yes",), dict(flag, help="do it without asking (for scripts)")),
+              (("--dry-run",), dict(flag, help="only list what would be done")))
 
     def cmd(name, help, *args, dirs=True, with_json=True, session=None):
         """A subcommand with --dir (and --session), args and --json."""
@@ -960,7 +974,10 @@ def build_parser():
         (("--session",), dict(default=None, metavar="NAME",
                               help="count runs in this session's transcript (" + SESSION_HELP +
                                    "; default: the newest session of the directory)")))
-    cmd("mcp", "MCP servers for a directory: where from, auth, last session")
+    cmd("mcp", "MCP servers for a directory: where from, auth, last session; "
+               "mcp on|off NAME... turns them on or off there (after y)",
+        (("action",), dict(nargs="?", choices=("on", "off"), default=None)),
+        (("names",), dict(nargs="*", metavar="NAME")), *change)
     cmd("disk", "disk space used by Claude Code data (lists only)",
         (("--sort",), dict(choices=disk.SORTS, default="size",
                            help="size (largest first, the default) or name")), dirs=False)
@@ -1000,6 +1017,15 @@ def build_parser():
         (("--refresh",), dict(flag, help="with --measure: measure again even if cached")),
         (("--allow-untrusted",), dict(flag, help="with --measure: also in a folder Claude "
                                                  "Code has not trusted")), dirs=False)
+    cmd("restart", "restart every idle session a restart would change (the ! ones), "
+                   "after y",
+        (("query",), dict(nargs="*",
+                          help="only sessions whose name, folder or id has all these words")),
+        *change, dirs=False)
+    cmd("skill", "turn skills on or off in a directory (.claude/settings.local.json), "
+                 "after y",
+        (("action",), dict(choices=("on", "off"))),
+        (("names",), dict(nargs="+", metavar="NAME")), *change)
     pf = sub.add_parser("profile", help="settings profiles (~/.config/cck/profiles): "
                                         "list, show, suggest, apply, command")
     pf.add_argument("action", choices=("list", "show", "suggest", "apply", "command"))
@@ -1013,7 +1039,7 @@ def build_parser():
     return p
 
 
-COMMANDS = {"overview": cmd_overview, "sessions": cmd_sessions,
+COMMANDS = {"restart": restartcmd.main, "skill": switchcmd.skill_main, "overview": cmd_overview, "sessions": cmd_sessions,
             "explain": cmd_explain, "search": cmd_search, "unused": cmd_unused,
             "hooks": cmd_hooks, "mcp": cmd_mcp, "disk": cmd_disk,
             "context": cmd_context, "context-start": cmd_context_start,

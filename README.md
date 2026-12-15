@@ -75,6 +75,28 @@ user settings. That is only information.
 There are also plain commands for scripts, such as `cck sessions` and
 `cck tokens`; many take `--json`. `cck --help` lists them.
 
+### Without the interactive screen
+
+These commands do what `A` and `o` do, for scripts or for asking Claude to do it.
+Each one lists what it will do and asks `y`; `--yes` skips the question,
+`--dry-run` only lists, `--json` prints JSON.
+
+```
+cck restart                    # like A: restart every idle session marked !
+cck restart docs               # only sessions whose name or folder has "docs"
+cck skill off brainstorming    # turn a skill off in this folder
+cck skill on brainstorming     # and back on
+cck mcp off github             # turn an MCP server off in this folder
+cck mcp on github --yes        # and back on, without asking
+```
+
+They exit with 0 when done or when there is nothing to do, 1 when something
+failed or could not be changed, or when you answer no, and 2 when they would
+have to ask but are not run in a terminal (add `--yes`). A skill of a plugin
+cannot be turned off alone: turn off the plugin with `claude plugin disable`.
+To update plugins without the screen, use `claude plugin marketplace update` and
+`claude plugin update <name>`, then `cck restart`.
+
 ## What it changes
 
 Looking around does not change your Claude Code settings. These actions do, and
@@ -83,11 +105,11 @@ each one asks you first:
 | Action | What changes |
 |---|---|
 | `o` on a plugin | Claude Code's settings, through `claude plugin enable` / `disable` |
-| `o` on a skill | the project's `.claude/settings.local.json` |
-| `o` on an MCP server | `~/.claude.json`, for that folder only |
+| `o` on a skill, or `cck skill on/off` | the project's `.claude/settings.local.json` |
+| `o` on an MCP server, or `cck mcp on/off` | `~/.claude.json`, for that folder only |
 | `u` on a plugin | updates it, through `claude plugin update` |
 | `R` on a session | stops it and starts it again with the same conversation |
-| `A` | the same, for every idle session marked `!` (busy ones are skipped) |
+| `A` or `cck restart` | the same, for every idle session marked `!` (busy ones are skipped) |
 | `x` in Disk usage | deletes the selected data **for good** |
 | `p` on a remote-control session | saves a settings profile, and can add it to the project's `.claude/settings.local.json` |
 
@@ -103,7 +125,7 @@ own Claude settings, it asks first.
 
 - Made for Linux. On macOS, finding remote-control sessions and restarting
   sessions do not work, because they need `/proc`; the rest is untested.
-- `t`, `R` and `A` need the sessions to run in tmux.
+- `t`, `R`, `A` and `cck restart` need the sessions to run in tmux.
 - cck reads files that Claude Code does not document as stable. After a Claude
   Code update some values may show `unknown`.
 

@@ -1,0 +1,181 @@
+"""Which sessions a restart would change and restarting them: the TUI's A and R and
+cck restart share these."""
+
+from . import remote, resolve
+from . import tui as _tui  # text helpers only, looked up at call time
+from .model import DIFF_ADD, DIFF_REMOVE, UNKNOWN
+from .sources import _plural
+
+
+def _list(sessions):
+    return sessions if isinstance(sessions, list) else []
+
+
+def one(text):
+    """Untrusted text (a title, a state, an error) as one line: control characters,
+    newlines included, and bidi marks blanked."""
+    return _tui.clean(text)
+
+
+def name(s):
+    return one(resolve.session_display(s))
+
+
+def _state(s):
+    return one(_tui.unk(s.state) or s.state)
+
+
+def reasons(s, loading=False):
+    """Why session s needs a restart ('adds 2 skills', '2.1.346 → 2.1.347'): [] when
+    it does not, None while its skill diff is still being made (loading: the
+    details are not ready yet, as the ! marks)."""
+    p = UNKNOWN if loading else s.pending
+    out = []
+    if isinstance(p, dict):
+        add, drop = p.get(DIFF_ADD) or 0, p.get(DIFF_REMOVE) or 0
+        if add or drop:
+            out.append(_tui.restart_words(add, drop, agents=s.pending_agents)[len("restart "):])
+    mcp = (getattr(s, "mcp_restart", None) or []) if isinstance(p, dict) else []
+    if mcp:
+        out.append("drops " + _plural(len(mcp), "MCP server"))
+    up = resolve.version_update(s.version)
+    if up:
+        out.append(up)
+    if not out and not isinstance(p, dict):
+        return None
+    return out
+
+
+def needed(sessions, loading=False):
+    """The sessions a restart would change (the ! ones)."""
+    return [x for x in _list(sessions) if reasons(x, loading)]
+
+
+def group(s, sessions):
+    """(restart plan of s, the sessions it restarts: s and the others under the same
+    remote-control), or why it cannot."""
+    plan = remote.restart_plan(s.pid, s.tmux, s.session_id)
+    if isinstance(plan, str):
+        return plan
+    under = [x for x in _list(sessions)
+             if x is not s and isinstance(x.pid, int)
+             and (remote.bridge_of(x.pid) or {}).get("pid") == plan["pid"]]
+    return plan, [s] + under
+
+
+def entry(plan, under):
+    """A plan for run(): names, and the conversations to find idle again at y."""
+    return dict(plan, names=", ".join(name(x) for x in under),
+                sids=[x.session_id for x in under],
+                pids={x.session_id: x.pid for x in under})
+
+
+def plan_all(sessions, loading=False, wanted=None):
+    """What A (or cck restart) would do: {"plans": entries for run(), "rows": (name,
+    reasons, None or the name of the session it comes along with: listed only as under
+    the same remote-control), "busy", "cannot": "name (why)" skipped, "checking": names not
+    known yet, "need": how many sessions need it}. wanted(s): only these count
+    (the sessions under the same remote-control still come along)."""
+    sessions = _list(sessions)
+    need = [x for x in needed(sessions, loading) if wanted is None or wanted(x)]
+    plans, rows, busy, cannot, seen = [], [], [], [], set()
+    for s in need:
+        if id(s) in seen:
+            continue
+        g = group(s, sessions)
+        if isinstance(g, str):
+            cannot.append("%s (%s)" % (name(s), one(g)))
+            continue
+        plan, under = g
+        seen.update(id(x) for x in under)
+        b = ["%s (%s)" % (name(x), _state(x)) for x in under if x.state != "idle"]
+        if b:
+            busy += b
+            continue
+        for x in under:
+            why = reasons(x, loading)
+            rows.append((name(x), one(" · ".join(why)), None) if why else
+                        (name(x), "", name(s)))
+        plans.append(entry(plan, under))
+    checking = [name(x) for x in sessions
+                if id(x) not in seen and (wanted is None or wanted(x))
+                and reasons(x, loading) is None]
+    return {"plans": plans, "rows": rows, "busy": busy, "cannot": cannot,
+            "checking": checking, "need": len(need)}
+
+
+def lines(p, again="pressing A again later"):
+    """The question's text for plan_all's p (it has plans), without the keys line."""
+    rows = p["rows"]
+    n = sum(1 for _, why, _ in rows if why)
+    w = max((_tui.dwidth(a) for a, why, _ in rows if why), default=0)
+    out = ["Restart %s?" % _plural(n, "session"), ""]
+    out += ["  " + (a + " " * (w - _tui.dwidth(a)) + "  " + why if why else
+                    "  + %s (same remote-control)" % a)
+            for a, why, _ in rows]
+    out.append("")
+    out += skipped_lines(p)
+    checking = p["checking"]
+    if checking:
+        out += _tui.wrap("Still checking: %s (%s includes %s if %s a restart)" % (
+            ", ".join(checking), again, "it" if len(checking) == 1 else "them",
+            "it needs" if len(checking) == 1 else "they need"), 70)
+    return out
+
+
+def skipped_lines(p):
+    out = []
+    if p["busy"]:
+        out += _tui.wrap("Skipped, busy: " + ", ".join(p["busy"]), 70)
+    if p["cannot"]:
+        out += _tui.wrap("Skipped, cannot restart: " + ", ".join(p["cannot"]), 70)
+    return out
+
+
+def members(pl, sessions):
+    """The sessions in sessions that plan pl restarts now: its own, and any under the
+    same remote-control (one started since the question counts too)."""
+    sids = set(pl["sids"])
+    return [x for x in _list(sessions)
+            if x.session_id in sids or (isinstance(x.pid, int) and (
+                remote.bridge_of(x.pid) or {}).get("pid") == pl["pid"])]
+
+
+def why_not(pl, sessions):
+    """Why plan pl must not run now (a whole line naming the session), or None:
+    sessions are the ones read just before it."""
+    if not isinstance(sessions, list):
+        return "%s: the sessions cannot be read again: not restarted" % pl["names"]
+    now = members(pl, sessions)
+    have = {x.session_id for x in now}
+    gone = [i for i in pl["sids"] if i not in have]
+    if gone:
+        return "%s: no longer running: not restarted" % pl["names"]
+    pids = pl.get("pids") or {}
+    again = [x for x in now if x.session_id in pids and x.pid != pids[x.session_id]]
+    if again:   # another run (A, or a second cck restart) restarted it: a new process
+        return "%s was restarted meanwhile: not restarted again" % name(again[0])
+    new = [x for x in now if x.session_id not in pl["sids"]]
+    if new:
+        return "%s: %s started under the same remote-control since: not restarted" % (
+            pl["names"], ", ".join(name(x) for x in new))
+    busy = [x for x in now if x.state != "idle"]
+    if busy:
+        return "%s is %s now: not restarted" % (name(busy[0]), _state(busy[0]))
+    return None
+
+
+def run(plans, fresh):
+    """y: restart each plan, one after another, each only if fresh() (the sessions
+    read again just before it) still has all of its sessions, all idle, and no other
+    under its remote-control. [(plan, None or what went wrong: a whole line naming the
+    sessions)], in order."""
+    out = []
+    for pl in plans:
+        no = why_not(pl, fresh())
+        if no:
+            out.append((pl, no))
+            continue
+        err = remote.restart(pl)
+        out.append((pl, "%s: %s" % (pl["names"], one(err)) if err else None))
+    return out
