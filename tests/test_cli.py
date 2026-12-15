@@ -401,17 +401,38 @@ class CliCleanTest(Base):
             f.write("---\nname: %s\ndescription: x\x1b[31mred\x85\n---\n" % EVIL)
         self.changed()
 
+    # Every subcommand, run on the planted name: a new subcommand must be added here
+    # (or to NOT_RUN with the reason), so its output is checked too.
+    NOT_RUN = ("context-start",)   # runs claude /context; its text is the cached numbers
+
+    def argvs(self):
+        d = ("--dir", self.server)
+        return {
+            "search": [["search", "evil", *d]],
+            "sessions": [["sessions"]],
+            "overview": [["overview", *d], ["overview", "--dir", self.home]],
+            "explain": [["explain", "frontend-design", *d],
+                        ["explain", "frontend-design:" + EVIL, *d]],
+            "unused": [["unused", *d]], "hooks": [["hooks", *d]], "mcp": [["mcp", *d]],
+            "disk": [["disk"]], "tokens": [["tokens", *d]], "inventory": [["inventory", *d]],
+            "context": [["context", F.SID_BG]], "remote": [["remote"]],
+            "profile": [["profile", "list"]],
+            "restart": [["restart", "--dry-run"]],
+            "skill": [["skill", "off", "frontend-design:" + EVIL, "--dry-run", *d],
+                      ["skill", "off", EVIL, "--dry-run", *d]],
+        }
+
     def test_no_control_characters(self):
+        argvs = self.argvs()
+        self.assertEqual(set(cli.COMMANDS), set(argvs) | set(self.NOT_RUN))
         seen = False
-        for argv in (["search", "evil", "--dir", self.server],
-                     ["sessions"],
-                     ["overview", "--dir", self.server],
-                     ["overview", "--dir", self.home],
-                     ["explain", "frontend-design", "--dir", self.server],
-                     ["explain", "frontend-design:" + EVIL, "--dir", self.server]):
-            text = run(argv)[1]
-            self.assertFalse(BAD.search(text), (argv, BAD.findall(text)))
-            seen = seen or "evil" in text
+        for argv in (a for cmd in argvs.values() for a in cmd):
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                text = run(argv)[1]
+            for name, got in (("stdout", text), ("stderr", err.getvalue())):
+                self.assertFalse(BAD.search(got), (argv, name, BAD.findall(got)))
+            seen = seen or "evil" in text + err.getvalue()
         self.assertTrue(seen)   # the planted name did reach the output
 
     def test_writer_keeps_tabs_and_newlines(self):
