@@ -1315,8 +1315,7 @@ def _version_node(session):
                 group="attention", state="older version: restart", state_short="restart",
                 attention="this session runs Claude Code %s; %s is already downloaded "
                           "(a restart switches to it)" % (ver, cur),
-                detail="The session runs Claude Code %s, older than the newest downloaded "
-                       "(%s). %s." % (ver, cur, resolve.VERSION_NOTE % cur),
+                detail="The session runs Claude Code %s. %s." % (ver, resolve.VERSION_NOTE % cur),
                 actions=("e",))
 
 

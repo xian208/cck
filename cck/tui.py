@@ -213,9 +213,8 @@ HELP_TEXT = [
     "  Its cache and backups: ~/.cache/cck/. The backups are full copies",
     "  of ~/.claude.json (with any secrets in it, such as MCP keys), of",
     "  settings files and of replaced profiles,",
-    "  readable only by you, newest 20 of each kept. It never runs",
-    "  claude plugin update, never writes in ~/.claude/bridge-spawn and",
-    "  never changes claude.ai account settings.",
+    "  readable only by you, newest 20 of each kept. It never writes in",
+    "  ~/.claude/bridge-spawn and never changes claude.ai account settings.",
     "",
     "Tools (left pane, below the sessions)",
     "  Switches   what to turn off: one row per thing o can switch (a",
@@ -1508,7 +1507,7 @@ def session_facts(s, home, loading=False):
         if words == ["pending unknown"] else [w for w in words if w.startswith("restart ")]
     cur = resolve.version_behind(s.version)
     if cur:
-        out.append("old version %s (current %s)" % (s.version, cur))
+        out.append("Claude Code " + resolve.version_update(s.version))
     out += [x for x in [reload_note(s)] if x]
     out += [w for w in words if w.endswith("source not found")]
     return out + ["folder " + short_path(s.cwd, home)]
@@ -2614,7 +2613,7 @@ def inv_rows(inv, path, width, query="", sorts=None, marks=frozenset()):
 def inv_title(mode, name, folder, width, search, version=None):
     """Line 1: 'Session · <name> · <folder> · Claude Code <version>' and
     '/ search' at the end (the version, then the folder, left out when narrow).
-    An old version reads '<version> → <what a restart moves it to>' and is kept
+    An old version reads '<version> → <the downloaded one a restart switches to>' and is kept
     longer than the folder."""
     sw = dwidth(search)
     room = width - sw - 3
@@ -3024,7 +3023,7 @@ def load_sorts(prefs):
 
 class App:
     PLANS = ("measure_plan", "profile_plan", "batch_scope_plan", "batch_plan",
-             "delete_plan", "session_restart_plan", "old_restart_plan", "update_plan")   # the question asked
+             "delete_plan", "session_restart_plan", "update_plan")   # the question asked
 
     def __init__(self, start_dir=None, loader=None):
         self.loader = loader or Loader()
@@ -3603,17 +3602,7 @@ class App:
         elif attr == "update_plan":
             self._start_update(plan)
         elif attr == "session_restart_plan":
-            err = remote.restart(plan)
-            self.status = err or ("restarted %s: it reconnects in a few seconds"
-                                  % plan["names"])
-        elif attr == "old_restart_plan":
-            errs = [e for e in ((pl["names"], remote.restart(pl)) for pl in plan) if e[1]]
-            done = len(plan) - len(errs)
-            self.status = "; ".join(
-                (["restarted %s: they reconnect in a few seconds"
-                  % ", ".join(pl["names"] for pl in plan if pl["names"] not in dict(errs))]
-                 if done else [])
-                + ["%s: %s" % e for e in errs])
+            self._do_restarts(plan)
         elif attr == "measure_plan":
             self.loader.measure_untrusted(plan["dir"], plan.get("model"))
             self.status = "measuring /context in %s (hooks off)" % short_path(
@@ -3668,7 +3657,7 @@ class App:
                "o": (lambda: self._sw_switch()) if sw else lambda: self._plugin_key(False),
                "O": (lambda: self._sw_switch(True)) if sw else lambda: self._plugin_key(True),
                "m": self._ask_measure, "p": self._ask_profile, "R": self._restart,
-               "A": self._ask_restart_old,
+               "A": self._ask_restart_old if self.focus == "left" else lambda: None,
                "h": lambda: setattr(self, "overlay", ("help", HELP_TEXT))}
         alias = {"k": "up", "j": "down", "g": "home", "G": "end",
                  " ": "v" if self.focus == "right" else "enter",
@@ -3690,10 +3679,35 @@ class App:
         plan = remote.restart_plan(s.pid, s.tmux, s.session_id)
         if isinstance(plan, str):
             return plan
-        under = [x for x in (self.sessions if isinstance(self.sessions, list) else [s])
-                 if isinstance(x.pid, int)
-                 and (remote.bridge_of(x.pid) or {}).get("pid") == plan["pid"]] or [s]
-        return plan, under
+        under = [x for x in (self.sessions if isinstance(self.sessions, list) else [])
+                 if x is not s and isinstance(x.pid, int)
+                 and (remote.bridge_of(x.pid) or {}).get("pid") == plan["pid"]]
+        return plan, [s] + under
+
+    @staticmethod
+    def _restart_entry(plan, under):
+        """A plan for _do_restarts: names, and the conversations to find idle again at y."""
+        return dict(plan, names=", ".join(resolve.session_display(x) for x in under),
+                    sids=[x.session_id for x in under])
+
+    def _do_restarts(self, plans):
+        """y: restart each plan whose sessions are all still idle, one after another."""
+        now = {x.session_id: x for x in (self.sessions if isinstance(self.sessions, list)
+                                         else [])}
+        ok, out = [], []
+        for pl in plans:
+            busy = [x for x in (now.get(i) for i in pl["sids"]) if x and x.state != "idle"]
+            if busy:
+                out.append("%s is %s now: not restarted" % (
+                    resolve.session_display(busy[0]), unk(busy[0].state) or busy[0].state))
+                continue
+            err = remote.restart(pl)
+            if err:
+                out.append("%s: %s" % (pl["names"], err))
+            else:
+                ok.append(pl["names"])
+        self.status = "; ".join(
+            (["restarted %s: back in a few seconds" % ", ".join(ok)] if ok else []) + out)
 
     def _ask_restart_session(self, s):
         group = self._restart_group(s)
@@ -3722,7 +3736,7 @@ class App:
             lines += [""] + ["Claude Code " + u for u in ups]
         lines += ["", "y restart   any other key: cancel"]
         self.overlay = ("restart " + names, lines)
-        self.session_restart_plan = dict(plan, names=names)
+        self.session_restart_plan = [self._restart_entry(plan, under)]
 
     def _old_sessions(self):
         """The listed sessions on an older Claude Code."""
@@ -3742,13 +3756,14 @@ class App:
                 continue
             group = self._restart_group(s)
             if isinstance(group, str):
-                seen.add(id(s))
                 cannot.append("%s (%s)" % (name(s), group))
                 continue
             plan, under = group
             seen.update(id(x) for x in under)
-            if any(x.state != "idle" for x in under):
-                busy += [name(x) for x in under if x.state != "idle"]
+            b = ["%s (%s)" % (name(x), unk(x.state) or x.state)
+                 for x in under if x.state != "idle"]
+            if b:
+                busy += b
                 continue
             for x in under:
                 up = resolve.version_update(x.version)
@@ -3756,14 +3771,14 @@ class App:
                     rows.append((name(x), up))
                 else:   # current already: restarts with its remote-control
                     rows.append(("  + %s (same remote-control)" % name(x), ""))
-            plans.append(dict(plan, names=", ".join(name(x) for x in under)))
+            plans.append(self._restart_entry(plan, under))
         n = sum(1 for _, up in rows if up)
         if not plans:
             self.status = "nothing restarted: " + "; ".join(
                 (["busy: " + ", ".join(busy)] if busy else [])
                 + (["cannot restart: " + ", ".join(cannot)] if cannot else []))
             return
-        w = max(dwidth(a) for a, up in rows if up)
+        w = max((dwidth(a) for a, up in rows if up), default=0)
         lines = ["Restart %s?" % _plural(n, "session"), ""]
         lines += ["  " + (a + " " * (w - dwidth(a)) + "  " + up if up else a) for a, up in rows]
         lines += ["", "Already downloaded; a restart switches to it."]
@@ -3773,7 +3788,7 @@ class App:
             lines += wrap("Skipped, cannot restart: " + ", ".join(cannot), 70)
         lines += ["", "y restart   any other key: cancel"]
         self.overlay = ("restart old sessions", lines)
-        self.old_restart_plan = plans
+        self.session_restart_plan = plans
 
     def _tab(self):
         self.focus = "right" if self.focus == "left" else "left"
@@ -4976,7 +4991,7 @@ class App:
             s = self.place()["session"]
             cur = resolve.version_behind(s.version)
             lines.append("Claude Code version: %s%s" % (
-                unk(s.version, False) or s.version, "; %s is installed" % cur if cur else ""))
+                unk(s.version, False) or s.version, "; " + resolve.VERSION_NOTE % cur if cur else ""))
             if isinstance(s.tmux, str) and s.tmux:
                 lines.append("Tmux: %s (t shows more)" % clean(s.tmux))
         self.overlay = ("explain " + ("%s %s" % (word, n.name) if word else n.name),

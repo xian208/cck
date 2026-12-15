@@ -226,7 +226,7 @@ class SessionFactsTest(unittest.TestCase):
             f = self.facts({"+": 0, "-": 3, "?": 1}, version="2.1.317",
                            reloaded_at="2026-12-08T10:35:00Z")
         self.assertEqual(f[0], "restart drops 3 skills")
-        self.assertEqual(f[1], "old version 2.1.317 (current 2.1.339)")
+        self.assertEqual(f[1], "Claude Code 2.1.317 → 2.1.339")
         self.assertTrue(f[2].startswith("reloaded ") and f[2].endswith("need restart"))
         self.assertEqual(f[3:], ["1 skill: source not found", "folder ~/src/app"])
 

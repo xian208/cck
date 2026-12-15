@@ -101,7 +101,7 @@ class SessionRestartTest(Base):
 
 
 class UpdateShownTest(Base):
-    """Where a restart updates Claude Code, the version it moves to is shown."""
+    """Where a restart switches Claude Code, the downloaded version it switches to is shown."""
 
     def setUp(self):
         super().setUp()
@@ -190,21 +190,46 @@ class RestartOldTest(Base):
         self.press_A(bridge)
         text = "\n".join(self.app.overlay[1])
         self.assertIn("+ %s (same remote-control)" % resolve.session_display(b), text)
+        self.app.handle_key("n")
+        b.version = "2.1.346"   # both old: still one restart
+        self.press_A(bridge)
+        self.assertIn("Restart 2 sessions?", self.app.overlay[1])
         with mock.patch.object(remote, "restart", return_value=None) as run:
             self.app.handle_key("y")
         self.assertEqual(run.call_count, 1)
         b.state = "busy"
         self.press_A(bridge)
         self.assertIsNone(self.app.overlay)
-        self.assertIn("busy: " + resolve.session_display(b), self.app.status)
+        self.assertIn("busy: %s (busy)" % resolve.session_display(b), self.app.status)
+
+    def test_busy_by_the_time_of_y_is_not_restarted(self):
+        a, b = self.ss[0], self.ss[1]
+        a.version = b.version = "2.1.346"
+        self.press_A()
+        b.state = "busy"
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            self.app.handle_key("y")
+        self.assertEqual([c[0][0]["pid"] for c in run.call_args_list], [1000 + a.pid])
+        self.assertIn("%s is busy now: not restarted" % resolve.session_display(b),
+                      self.app.status)
+
+    def test_only_in_the_left_pane(self):
+        self.ss[0].version = "2.1.346"
+        self.app.focus = "right"
+        self.press_A()
+        self.assertIsNone(self.app.overlay)
 
     def test_failure_is_said(self):
-        self.ss[0].version = "2.1.346"
+        a, b = self.ss[0], self.ss[1]
+        a.version = b.version = "2.1.346"
         self.press_A()
-        with mock.patch.object(remote, "restart", return_value="tmux is gone"):
+        with mock.patch.object(remote, "restart",
+                               side_effect=lambda pl: "tmux is gone"
+                               if pl["pid"] == 1000 + b.pid else None):
             self.app.handle_key("y")
-        self.assertIn("tmux is gone", self.app.status)
-        self.assertNotIn("restarted", self.app.status)
+        done, _, failed = self.app.status.partition("; ")
+        self.assertEqual(done, "restarted %s: back in a few seconds" % resolve.session_display(a))
+        self.assertEqual(failed, "%s: tmux is gone" % resolve.session_display(b))
 
 
 class RemoteRestartTest(unittest.TestCase):

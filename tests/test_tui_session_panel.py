@@ -146,7 +146,7 @@ class SessionPanelTest(PanelChecks, Base):
                 for t, _ in out:
                     self.assertLessEqual(tui.dwidth(t), w)
                     self.assertNotIn("\u2026", t)
-            # only the version: still a warning, it says a restart updates it
+            # only the version: still a warning, it says a restart switches to it
             s.pending = {"+": 0, "-": 0, "?": 0}
             out = tui.session_panel(s, d, "/h", 77)
             self.assertTrue(out[1][0].startswith("! "), out)

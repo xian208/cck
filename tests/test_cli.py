@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fixtures as F
 from helpers import ROOT, Base, goto_plugin, run, run_json
 
+import cck
 from cck import cli, resolve, tui
 from cck import model as M
 
@@ -33,6 +34,16 @@ class CliTest(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(self.fx.patched())
+
+    def test_help_says_what_it_changes_and_version(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["--version"])
+        self.assertEqual(out.getvalue().strip(), "cck " + cck.__version__)
+        text = cli.build_parser().format_help()
+        self.assertNotIn("Read-only", text)
+        for key in ("(o)", "(u)", "(R, A)"):
+            self.assertIn(key, text)
 
     def test_overview_json(self):
         code, text = run(["overview", "--dir", self.server, "--json"])

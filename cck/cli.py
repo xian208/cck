@@ -8,7 +8,7 @@ import shlex
 import shutil
 import sys
 
-from . import disk, profiles, remote, resolve, sources, tui
+from . import __version__, disk, profiles, remote, resolve, sources, tui
 from .model import DIFF_UNEXPLAINED, LAYER_BUNDLED, NOT_TRUSTED, UNKNOWN, ContextStart
 from .sources import _plural
 
@@ -919,8 +919,12 @@ def cmd_disk(args, out):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="cck", description=(
-        "Read-only view of Claude Code plugins, skills and sessions. "
-        "With no subcommand, starts the interactive UI."))
+        "View Claude Code plugins, skills, MCP servers and sessions. With no "
+        "subcommand, starts the interactive UI, which can also turn plugins, skills and "
+        "MCP servers on or off (o), update a plugin (u), restart sessions (R, A), "
+        "delete old data (x) and save a settings profile (p); it asks before each "
+        "change."))
+    p.add_argument("--version", action="version", version="cck " + __version__)
     p.add_argument("--dir", default=None,
                    help="directory to inspect (default: the current directory); "
                         "may also be given after the subcommand")
