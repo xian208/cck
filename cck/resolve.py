@@ -2943,7 +2943,7 @@ def _fill_latest(p, mkts, recs):
     if _is_readonly(p):
         p.index_updated = p.latest = p.latest_status = NA
         if p.account_source and not p.shadowed_by:
-            found = sources.checkout_plugin_version(p.account_source[0], p.name)
+            found = sources.plugin_source_version(p.account_source[0], p.name)
             status = compare_versions(p.version, found[0]) if found else UNKNOWN
             if status in (LATEST_CURRENT, LATEST_OUTDATED):   # an older checkout says nothing
                 p.latest, p.latest_status = found[0], status

@@ -221,6 +221,15 @@ class RestartCmdTest(Base):
             "it does not run in tmux" if tmux is None else self.plan(pid, tmux, sid)))
         code, out, _ = self.cmd("--dry-run")
         self.assertIn("Skipped, cannot restart: s2 (it does not run in tmux)", out)
+        # what to run by hand, when cck can read it
+        with mock.patch.object(remote, "manual_command",
+                               side_effect=lambda pid, sid: "cd /w && claude --resume " + sid):
+            code, out, _ = self.cmd("--dry-run")
+            self.assertIn("quit it in its terminal, then run there:\n  s2:\n"
+                          "    cd /w && claude --resume " + self.ss[1].session_id, out)
+            data = json.loads(self.cmd("--dry-run", "--json")[1])
+        self.assertEqual(data["manual"], [{"name": "s2", "command":
+                                           "cd /w && claude --resume " + self.ss[1].session_id}])
         self.ss = [session(3)]
         code, out, _ = self.cmd()
         self.assertEqual((code, out), (0, "No session needs a restart.\n"))

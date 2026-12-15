@@ -81,6 +81,13 @@ class SessionRestartTest(Base):
             app.handle_key("R")
         self.assertFalse(app.done)
         self.assertIn("cannot restart", app.status)
+        with mock.patch.object(remote, "restart_plan", return_value="it does not run in tmux"), \
+                mock.patch.object(remote, "manual_command", return_value="cd /w && claude -r x"):
+            app.handle_key("R")
+        text = "\n".join(app.overlay[1])
+        self.assertIn("does not run in tmux", " ".join(app.overlay[1]))
+        self.assertIn("    cd /w && claude -r x", text)
+        self.assertIsNone(app.session_restart_plan)   # nothing to say y to
 
     def test_busy_waits(self):
         app = self.app_on_session("busy")

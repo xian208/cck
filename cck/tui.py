@@ -203,7 +203,8 @@ HELP_TEXT = [
     "                      read again; asks for y, all idle. Outside tmux: a",
     "                      claude started with cck claude restarts in its own",
     "                      terminal; a remote-control started from a shell",
-    "                      moves to a new tmux session (cck-<its name>)",
+    "                      moves to a new tmux session (cck-<its name>);",
+    "                      otherwise it shows the command to run yourself",
     "  A                   R for every idle session marked !, after one y",
     "  Without this screen the same, after y (--yes: no question, --dry-run:",
     "  only the list): cck restart (A), cck skill on|off NAME and",
@@ -348,7 +349,9 @@ HELP_TEXT = [
     "  [-] read-only, off (src shows the settings layer if one decides)",
     "  [!] named in enabledPlugins but not installed",
     "  ver 1.0.0*   the local marketplace copy has a newer version; for a",
-    "               plugin of your claude.ai account, ~/code/<marketplace>",
+    "               plugin of your claude.ai account, a marketplace Claude",
+    "               Code keeps here, else a folder in code_dirs",
+    "               (~/.config/cck/config.json or CCK_CODE_DIRS)",
     "",
     "Left pane",
     "  under a project:",
@@ -3721,7 +3724,13 @@ class App:
     def _ask_restart_session(self, s):
         group = self._restart_group(s)
         if isinstance(group, str):
-            self.status = "cannot restart %s: %s" % (resolve.session_display(s), group)
+            m = restarts.manual(s)
+            if m is None:
+                self.status = "cannot restart %s: %s" % (resolve.session_display(s), group)
+                return
+            lines = wrap("cck cannot restart %s: %s." % (m[0], restarts.one(group)), 70)
+            self.overlay = ("restart " + m[0], lines + restarts.manual_lines([m])
+                            + ["", "any key: close"])
             return
         plan, under = group
         busy = [x for x in under if x.state != "idle"]
@@ -3749,6 +3758,10 @@ class App:
         if not p["need"]:
             self.status = ("no session needs a restart" + (
                 " (still checking %d)" % len(p["checking"]) if p["checking"] else ""))
+            return
+        if not p["plans"] and p["manual"]:
+            self.overlay = ("restart sessions", ["Nothing cck can restart.", ""]
+                            + restarts.skipped_lines(p) + ["", "any key: close"])
             return
         if not p["plans"]:
             self.status = "nothing restarted: " + "; ".join(

@@ -28,7 +28,9 @@ def _json_plan(p):
     return {"restart": [one(pl) for pl in p["plans"]],
             "rows": [dict({"name": a, "reasons": why}, **({"with": w} if w else {}))
                      for a, why, w in p["rows"]],
-            "busy": p["busy"], "cannot": p["cannot"], "checking": p["checking"]}
+            "busy": p["busy"], "cannot": p["cannot"],
+            "manual": [{"name": n, "command": c} for n, c in p["manual"]],
+            "checking": p["checking"]}
 
 
 def main(args, out, err=None, inp=None):

@@ -658,25 +658,66 @@ def account_source(install_path):
     return (name, kind) if isinstance(name, str) and isinstance(kind, str) else None
 
 
-def checkout_plugin_version(marketplace, name):
-    """(version, checkout) of plugin name in ~/code/<marketplace>, when that is a git
-    checkout whose marketplace.json lists it; None if not. claude.ai names only the
-    marketplace of a synced plugin, not its repository."""
-    if not _SLUG_PART.match(marketplace):
-        return None
-    repo = os.path.join(home(), "code", marketplace)
-    if _git_dir(repo) is None:
-        return None
-    index = _read_json_memo(os.path.join(repo, ".claude-plugin", "marketplace.json"))
+CODE_DIRS_ENV = "CCK_CODE_DIRS"
+
+
+def config_path():
+    return os.path.join(home(), ".config", "cck", "config.json")
+
+
+def code_dirs():
+    """Folders that hold source checkouts, from CCK_CODE_DIRS (separated by ":") or
+    else "code_dirs" of ~/.config/cck/config.json, "~" expanded; [] when neither."""
+    env = os.environ.get(CODE_DIRS_ENV)
+    if env is not None:
+        raw = env.split(os.pathsep)
+    else:
+        data = read_json(config_path())
+        raw = data.get("code_dirs") if isinstance(data, dict) else None
+        raw = raw if isinstance(raw, list) else []
+    h = home()
+    return [os.path.abspath(h + p[1:] if p == "~" or p.startswith("~/") else p)
+            for p in raw if isinstance(p, str) and p.strip()]
+
+
+def _listed_version(folder, name):
+    """(version, marketplace.json name) of plugin name in the marketplace folder
+    (its plugin.json, else its entry's version); None if not listed or no version."""
+    index = _read_json_memo(os.path.join(folder, ".claude-plugin", "marketplace.json"))
     plugins = index.get("plugins") if isinstance(index, dict) else None
     for e in plugins if isinstance(plugins, list) else ():
         if not isinstance(e, dict) or e.get("name") != name:
             continue
-        src, base = e.get("source"), os.path.realpath(repo)
-        d = os.path.realpath(os.path.join(repo, src)) if isinstance(src, str) else ""
+        src, base = e.get("source"), os.path.realpath(folder)
+        d = os.path.realpath(os.path.join(folder, src)) if isinstance(src, str) else ""
         v = plugin_json_version(d) if d.startswith(base + os.sep) else None
         v = v if isinstance(v, str) else e.get("version")
-        return (v, repo) if isinstance(v, str) else None
+        return (v, index.get("name")) if isinstance(v, str) else None
+    return None
+
+
+def plugin_source_version(marketplace, name):
+    """(version, folder) of plugin name in a copy of its marketplace on this machine:
+    the marketplaces Claude Code keeps (~/.claude/plugins/marketplaces/*) first, then
+    the folders in code_dirs(); None when none lists it. Matched by plugin name, as
+    claude.ai's marketplace name can differ from marketplace.json's; when several
+    marketplaces list it, only the one named marketplace counts."""
+    for bases in ([os.path.join(claude_dir(), "plugins", "marketplaces")], code_dirs()):
+        found = []
+        for base in bases:
+            try:
+                names = sorted(os.listdir(base))
+            except OSError:
+                continue
+            for d in names:
+                folder = os.path.join(base, d)
+                hit = _listed_version(folder, name) if os.path.isdir(folder) else None
+                if hit:
+                    found.append((hit[0], folder, hit[1]))
+        exact = [f for f in found if f[2] == marketplace]
+        pick = exact[0] if exact else found[0] if len(found) == 1 else None
+        if pick:
+            return pick[0], pick[1]
     return None
 
 
@@ -1238,9 +1279,10 @@ def _url_names(url, slug):
 
 def repo_checkout(text, near=None, only=None):
     """(owner/name, path) of the first "owner/name" in text whose git checkout is
-    ~/code/<name> or a folder <name> next to near, its remote url naming owner/name
-    (only: just a repository of that name); None if none. Reads .git config only."""
-    homes = [os.path.join(home(), "code")]
+    <name> in one of code_dirs() or a folder <name> next to near, its remote url naming
+    owner/name (only: just a repository of that name); None if none. Reads .git config
+    only."""
+    homes = code_dirs()
     if near:
         homes.append(os.path.dirname(os.path.abspath(near)))
     seen = set()

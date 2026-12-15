@@ -147,6 +147,30 @@ terminal goes back to the shell and says where it went; `tmux attach -t cck-myap
 A remote-control started by a shell loop (`while :; do claude remote-control;
 done`) is started again by that loop too, so stop the loop first.
 
+When cck cannot restart a session (a plain `claude` outside tmux), `R`, `A` and
+`cck restart` show the command to run yourself after quitting it:
+
+```
+To restart it yourself, quit it in its terminal, then run there:
+  myapp:
+    cd /home/you/code/myapp && claude --permission-mode auto --resume 1a2b3c4d-…
+```
+
+## Settings
+
+`~/.config/cck/config.json` (optional):
+
+```json
+{"code_dirs": ["~/src", "~/work"]}
+```
+
+`code_dirs` are folders that hold your source checkouts. cck looks there for a
+plugin of your claude.ai account (after the marketplaces Claude Code keeps in
+`~/.claude/plugins/marketplaces`) to tell you when a newer version exists, and
+for the repository of a skill you uploaded, to tell you it has newer commits.
+Without `code_dirs`, cck does not look in any folder of yours. The environment
+variable `CCK_CODE_DIRS=~/src:~/work` takes the place of the file's list.
+
 ## Limits
 
 - Made for Linux. On macOS, finding remote-control sessions and restarting

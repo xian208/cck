@@ -133,6 +133,29 @@ shell，並顯示它搬到哪裡；用 `tmux attach -t cck-myapp`（或在 cck �
 之後的重啟都在那個 tmux session 裡進行。用 shell 迴圈開的 remote-control
 （`while :; do claude remote-control; done`）會被迴圈再開一次，請先停掉迴圈。
 
+cck 無法重啟的 session（不在 tmux 裡、直接開的 `claude`），按 `R`、`A` 或執行
+`cck restart` 時，會列出結束它之後要自己執行的指令：
+
+```
+To restart it yourself, quit it in its terminal, then run there:
+  myapp:
+    cd /home/you/code/myapp && claude --permission-mode auto --resume 1a2b3c4d-…
+```
+
+## 設定
+
+`~/.config/cck/config.json`（可以不建立）：
+
+```json
+{"code_dirs": ["~/src", "~/work"]}
+```
+
+`code_dirs` 是放原始碼 checkout 的資料夾。cck 會先在 Claude Code 保存的
+marketplace（`~/.claude/plugins/marketplaces`）找你 claude.ai 帳號裡的 plugin，找不到
+再到這些資料夾找，有新版就提醒你；你上傳的 skill 也會到這裡找它的 repository，有新的
+commit 就提醒你。沒設定 `code_dirs` 時，cck 不會去找你的任何資料夾。環境變數
+`CCK_CODE_DIRS=~/src:~/work` 會取代設定檔裡的清單。
+
 ## 限制
 
 - 為 Linux 設計。在 macOS 上找不到 remote-control session，也不能重啟 session，因為這些功能需要

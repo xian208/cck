@@ -336,7 +336,7 @@ class FakeSources:
     # Pure file readers: use the real implementations against the fake HOME.
     def __getattr__(self, name):
         if name in ("marketplaces", "installed_records", "plugin_json_version",
-                    "checkout_plugin_version", "tilde",
+                    "plugin_source_version", "code_dirs", "tilde",
                     "listing_descriptions", "listing_aliases", "last_full_listing_time", "last_record_time",
                     "cleared_from", "disabled_mcp_servers",
                     "transcript_version", "claude_executable",

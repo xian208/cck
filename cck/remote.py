@@ -457,6 +457,23 @@ def resume_command(pid, session_id):
     return new, cwd
 
 
+def manual_command(pid, session_id):
+    """What to run by hand, after quitting session pid, to start it again: "cd <its
+    folder> && <its remote-control>", or the same for claude --resume <session_id>;
+    None when it cannot be read."""
+    if not isinstance(pid, int):
+        return None
+    bridge = bridge_of(pid)
+    if bridge is not None:
+        argv, cwd = _read_cmdline(bridge["pid"]), _read_cwd(bridge["pid"])
+    else:
+        r = resume_command(pid, session_id)
+        argv, cwd = r if isinstance(r, tuple) else (None, None)
+    if not argv or cwd is None:
+        return None
+    return "cd %s && %s" % (shlex.quote(cwd), shlex.join(argv))
+
+
 def _claude_plan(pid, tmux, session_id):
     """restart_plan of a claude run by cck claude, or typed into a tmux pane's shell."""
     wrapper = wrapper_of(pid)

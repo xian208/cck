@@ -998,7 +998,7 @@ def _source_words(rec):
 
 
 def _older_than(rec, near):
-    """'older than ~/code/<name> (N commits since)' of a skill uploaded by you whose
+    """'older than <checkout> (N commits since)' of a skill uploaded by you whose
     repository, checked out here, has commits after its update; '' if not."""
     if not rec["own"] or not rec["updated"]:
         return ""

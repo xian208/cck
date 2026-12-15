@@ -3,10 +3,10 @@ how to update one (cck cannot), and a copy that a local plugin replaces."""
 
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,17 +29,19 @@ class SyncedPluginBase(Base):
                       {"marketplace_name": marketplace, "marketplace_kind": kind})
         self.changed()
 
-    def checkout(self, version, marketplace="my-skills", name=KIT):
-        """A git checkout ~/code/<marketplace> that has plugin name at version."""
-        if shutil.which("git") is None:
-            self.skipTest("git is not installed")
-        repo = self.fx.path("code", marketplace)
+    def checkout(self, version, marketplace="my-skills", name=KIT, where=None,
+                 index_name="other"):
+        """A copy of a marketplace listing plugin name at version: in Claude Code's
+        marketplaces folder (where=None; not a git checkout) or in folder where."""
+        base = where or self.fx.path(".claude", "plugins", "marketplaces")
+        repo = os.path.join(base, marketplace)
         F._write_json(os.path.join(repo, ".claude-plugin", "marketplace.json"),
-                      {"name": "other", "plugins": [{"name": name, "source": "./plugins/" + name}]})
+                      {"name": index_name,
+                       "plugins": [{"name": name, "source": "./plugins/" + name}]})
         F._write_json(os.path.join(repo, "plugins", name, ".claude-plugin", "plugin.json"),
                       {"name": name, "version": version})
-        subprocess.run(["git", "init", "-q", repo], check=True)
         self.changed()
+        return repo
 
     def shadow(self):
         def edit(d):
@@ -83,12 +85,23 @@ class NewerVersionTest(SyncedPluginBase):
         super().setUp()
         self.source("my-skills", M.ACCOUNT_MARKETPLACE)
         self.installed = self.plugin().plugin.version
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop(sources.CODE_DIRS_ENV, None)
 
-    def test_newer_checkout(self):
-        self.checkout("99.0.0")
+    def latest(self):
         p = self.plugin().plugin
-        self.assertEqual((p.latest, p.latest_status), ("99.0.0", M.LATEST_OUTDATED))
-        self.assertIn("Update available: %s -> 99.0.0 (in ~/code/my-skills)" % self.installed,
+        return p.latest, p.latest_status
+
+    def config(self, dirs):
+        F._write_json(self.fx.path(".config", "cck", "config.json"), {"code_dirs": dirs})
+        self.changed()
+
+    def test_newer_in_a_marketplace_claude_code_keeps(self):
+        # found by plugin name: its marketplace.json is named "other", not "my-skills"
+        self.checkout("99.0.0", marketplace="some-folder")
+        self.assertEqual(self.latest(), ("99.0.0", M.LATEST_OUTDATED))
+        self.assertIn("Update available: %s -> 99.0.0 (in "
+                      "~/.claude/plugins/marketplaces/some-folder)" % self.installed,
                       self.summary())
 
     def test_same_version_needs_no_steps(self):
@@ -96,15 +109,50 @@ class NewerVersionTest(SyncedPluginBase):
         self.assertEqual(self.plugin().plugin.latest_status, M.LATEST_CURRENT)
         self.assertNotIn("To update", self.summary())
 
-    def test_older_or_unrelated_checkout_says_nothing(self):
+    def test_older_or_unrelated_copy_says_nothing(self):
         for version, name in (("0.0.1", KIT), ("99.0.0", "another")):
             with self.subTest(version=version, name=name):
-                shutil.rmtree(self.fx.path("code", "my-skills"), ignore_errors=True)
+                shutil.rmtree(self.fx.path(".claude", "plugins", "marketplaces"),
+                              ignore_errors=True)
                 self.checkout(version, name=name)
                 self.assertIs(self.plugin().plugin.latest_status, M.NA)
 
-    def test_marketplace_name_is_no_path(self):
-        self.assertIsNone(sources.checkout_plugin_version("../my-skills", KIT))
+    def test_no_code_folder_by_default(self):
+        self.checkout("99.0.0", where=self.fx.path("code"))
+        self.assertIs(self.plugin().plugin.latest_status, M.NA)
+
+    def test_code_dirs_from_the_config_file_then_the_environment(self):
+        self.checkout("98.0.0", where=self.fx.path("src"))
+        self.checkout("97.0.0", where=self.fx.path("work"))
+        self.config(["~/src"])
+        self.assertEqual(self.latest(), ("98.0.0", M.LATEST_OUTDATED))
+        os.environ[sources.CODE_DIRS_ENV] = self.fx.path("work")
+        self.changed()
+        self.assertEqual(self.latest(), ("97.0.0", M.LATEST_OUTDATED))
+        os.environ[sources.CODE_DIRS_ENV] = ""   # set but empty: no folders
+        self.changed()
+        self.assertIs(self.plugin().plugin.latest_status, M.NA)
+
+    def test_claude_code_marketplaces_come_before_code_dirs(self):
+        self.checkout("98.0.0", where=self.fx.path("src"))
+        self.config(["~/src"])
+        self.checkout("97.0.0")
+        self.assertEqual(self.latest()[0], "97.0.0")
+
+    def test_several_marketplaces_list_it_only_the_named_one_counts(self):
+        self.checkout("98.0.0", marketplace="a")
+        self.checkout("97.0.0", marketplace="b")
+        self.assertIs(self.plugin().plugin.latest_status, M.NA)   # which one: unknown
+        self.checkout("96.0.0", marketplace="c", index_name="my-skills")
+        self.assertEqual(self.latest()[0], "96.0.0")
+
+    def test_broken_config_means_no_folders(self):
+        path = self.fx.path(".config", "cck", "config.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("{not json")
+        self.changed()
+        self.assertEqual(sources.code_dirs(), [])
 
 
 class ShadowedTest(SyncedPluginBase):

@@ -54,7 +54,7 @@ set_plugin_enabled(plugin_id, on, scope, cwd) -> (bool, str)   # write exception
 plugin_id_ok(plugin_id) -> bool        # set_plugin_enabled would accept it
 same_files(a, b, max_bytes, hidden=False) -> bool | UNKNOWN   # same files, same bytes
 account_source(install_path) -> (marketplace, kind) | None   # of a synced plugin
-checkout_plugin_version(marketplace, name) -> (version, path) | None   # ~/code/<marketplace>
+plugin_source_version(marketplace, name) -> (version, path) | None   # marketplaces, then code_dirs
 purge_project(path) -> (bool, str)     # write exception 3
 update_plugin(plugin_id, marketplace, scope=None, cwd=None) -> (bool, str)   # exception 8
 context_start(dir, refresh=False, allow_untrusted=False, model=None)
@@ -93,7 +93,7 @@ user_commands() / project_commands(dir) -> list[Skill] | UNKNOWN
 synced_skills() -> list[Skill] | UNKNOWN       # "anthropic-skills:<name>"
 synced_manifest() -> dict[str, dict] | UNKNOWN # name -> source, own, updated, ...
 repo_checkout(text, near=None, only=None) -> (str, str) | None
-    # owner/name named in text, checked out in ~/code or next to near (.git config only)
+    # owner/name named in text, checked out in code_dirs() or next to near (.git config only)
 commits_since(repo, since) -> int | UNKNOWN    # "git rev-list --count"; memoized by HEAD
 projects() -> list[Project]
 transcript_path(cwd, session_id) -> str | None

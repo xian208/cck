@@ -63,6 +63,27 @@ def group(s, sessions):
     return plan, [s] + under
 
 
+MANUAL_HEAD = "To restart it yourself, quit it in its terminal, then run there:"
+
+
+def manual(s):
+    """(name, the command to run by hand) of a session cck cannot restart, or None."""
+    cmd = remote.manual_command(s.pid, s.session_id)
+    return (name(s), one(cmd)) if cmd else None
+
+
+def manual_lines(found):
+    """The how-to-restart-it-yourself lines for manual()'s (name, command) pairs."""
+    if not found:
+        return []
+    head = MANUAL_HEAD if len(found) == 1 else \
+        "To restart them yourself, quit each in its terminal, then run there:"
+    out = ["", head]
+    for n, cmd in found:
+        out += ["  " + n + ":", "    " + cmd]
+    return out
+
+
 def entry(plan, under):
     """A plan for run(): names, and the conversations to find idle again at y."""
     return dict(plan, names=", ".join(name(x) for x in under),
@@ -78,13 +99,15 @@ def plan_all(sessions, loading=False, wanted=None):
     (the sessions under the same remote-control still come along)."""
     sessions = _list(sessions)
     need = [x for x in needed(sessions, loading) if wanted is None or wanted(x)]
-    plans, rows, busy, cannot, seen = [], [], [], [], set()
+    plans, rows, busy, cannot, manuals, seen = [], [], [], [], [], set()
     for s in need:
         if id(s) in seen:
             continue
         g = group(s, sessions)
         if isinstance(g, str):
             cannot.append("%s (%s)" % (name(s), one(g)))
+            m = manual(s)
+            manuals += [m] if m else []
             continue
         plan, under = g
         seen.update(id(x) for x in under)
@@ -101,7 +124,7 @@ def plan_all(sessions, loading=False, wanted=None):
                 if id(x) not in seen and (wanted is None or wanted(x))
                 and reasons(x, loading) is None]
     return {"plans": plans, "rows": rows, "busy": busy, "cannot": cannot,
-            "checking": checking, "need": len(need)}
+            "manual": manuals, "checking": checking, "need": len(need)}
 
 
 def lines(p, again="pressing A again later"):
@@ -171,6 +194,7 @@ def skipped_lines(p):
         out += _tui.wrap("Skipped, busy: " + ", ".join(p["busy"]), 70)
     if p["cannot"]:
         out += _tui.wrap("Skipped, cannot restart: " + ", ".join(p["cannot"]), 70)
+    out += manual_lines(p.get("manual"))
     return out
 
 

@@ -59,6 +59,7 @@ class SyncedBase(Base):
             self.skipTest("git is not installed")
         repo = self.fx.path("code", name)
         os.makedirs(repo)
+        F._write_json(self.fx.path(".config", "cck", "config.json"), {"code_dirs": ["~/code"]})
         git(repo, "init", "-q")
         git(repo, "remote", "add", "origin", "git@github.com:%s.git" % slug)
         for i, when in enumerate(["2026-11-01T10:00:00Z"] + [
@@ -143,6 +144,19 @@ class SourceAndOrderTest(SyncedBase):
 
 
 class OlderThanTest(SyncedBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop(sources.CODE_DIRS_ENV, None)
+
+    def test_no_code_dirs_no_note(self):
+        self.add_synced("my-style", "My style (someone/my-style).", "plugin", own=True)
+        self.repo("my-style", "someone/my-style")
+        os.unlink(self.fx.path(".config", "cck", "config.json"))
+        self.changed()
+        _, owner = self.synced_rows()
+        self.assertEqual(owner.children[0].note_warn, "")
+
     def test_older_than_its_repository(self):
         self.add_synced("my-style", "My style (someone/my-style).", "plugin", own=True)
         repo = self.repo("my-style", "someone/my-style")

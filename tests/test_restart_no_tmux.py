@@ -74,6 +74,20 @@ class WrapperPlanTest(FakeProc):
             plan = remote.restart_plan(950, None, SID)
         self.assertEqual(plan["argv"], ["claude", "--model", "opus"])
 
+    def test_manual_command_for_a_claude_outside_tmux(self):
+        self.write_proc(950, 800, ["claude", "--model", "opus", "fix it"], cwd="/w/my dir")
+        with mock.patch.object(remote, "claude_options", return_value=OPTS), \
+                mock.patch.object(remote.sources, "transcript_path", return_value="/t.jsonl"):
+            self.assertEqual(remote.manual_command(950, SID),
+                             "cd '/w/my dir' && claude --model opus --resume " + SID)
+        self.assertIsNone(remote.manual_command(951, SID))   # gone
+
+    def test_manual_command_for_a_remote_control(self):
+        self.write_proc(900, 1, ["claude", "remote-control", "--name", "a b"])
+        self.write_proc(950, 900, ["claude", "--print"])
+        self.assertEqual(remote.manual_command(950, SID),
+                         "cd /w/a && claude remote-control --name 'a b'")
+
     def test_wrapper_must_be_the_parent(self):
         # a claude started from a shell inside a wrapped claude inherits CCK_WRAPPER
         self.write_proc(950, 800, ["claude"], env={"CCK_WRAPPER": "700"})
@@ -122,7 +136,7 @@ class MovePlanTest(FakeProc):
         super().setUp()
         self.enterContext(mock.patch.object(remote.shutil, "which", return_value="/bin/tmux"))
         self.write_proc(900, 500, ["claude", "remote-control", "--name", "a b"],
-                        env={"PATH": "/bin", "SECRET": "s3", "TERM": "xterm-kitty",
+                        env={"PATH": "/bin", "SECRET": "s3cr3t-Value", "TERM": "xterm-kitty",
                              "WINDOWID": "1"})
         self.write_proc(950, 900, ["claude", "--print"])
 
@@ -191,12 +205,12 @@ class MovePlanTest(FakeProc):
         self.assertEqual(restarts.done_words(dict(p, names="a b")),
                          "a b (now in tmux session cck-a-b)")
         # the environment went through a private file, never a command line
-        self.assertFalse(any("s3" in " ".join(c[1:]) for c in calls if c[0] != "killpg"))
+        self.assertFalse(any("s3cr3t-Value" in " ".join(c[1:]) for c in calls if c[0] != "killpg"))
         mode = stat.S_IMODE(os.stat(self.launch).st_mode)
         self.assertEqual(mode, 0o600)
         with open(self.launch) as f:
             saved = json.load(f)
-        self.assertEqual(saved["env"], {"PATH": "/bin", "SECRET": "s3"})   # no TERM, WINDOWID
+        self.assertEqual(saved["env"], {"PATH": "/bin", "SECRET": "s3cr3t-Value"})   # no TERM, WINDOWID
         self.assertEqual(saved["cwd"], "/w/a")
 
     def test_tmux_fails_nothing_is_stopped(self):
