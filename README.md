@@ -121,11 +121,38 @@ To count tokens, cck runs Claude Code's own `/context` in the background, withou
 calling a model or saving a session. In a folder you have not trusted that has its
 own Claude settings, it asks first.
 
+## Restarting without tmux
+
+cck cannot type into a terminal it does not own, so outside tmux it restarts a
+session in one of two ways:
+
+```sh
+alias claude='cck claude'      # in ~/.bashrc: every claude you start can be restarted
+claude --permission-mode auto  # runs claude as before
+```
+
+`cck claude` runs claude in the same terminal and waits. When cck restarts it,
+the wrapper stops claude and runs it again with `--resume`, in the same
+terminal and folder:
+
+```
+cck: restarting claude: /home/you/.local/bin/claude --permission-mode auto --resume 1a2b3c4d-…
+```
+
+A `claude remote-control` started from a shell outside tmux moves to a new tmux
+session named `cck-<its --name>`, with the same folder and environment. Its old
+terminal goes back to the shell and says where it went; `tmux attach -t cck-myapp`
+(or `t` in cck) shows it. Its later restarts happen in that tmux session.
+
 ## Limits
 
 - Made for Linux. On macOS, finding remote-control sessions and restarting
   sessions do not work, because they need `/proc`; the rest is untested.
-- `t`, `R`, `A` and `cck restart` need the sessions to run in tmux.
+- `t` needs the session to run in tmux. `R`, `A` and `cck restart` restart a
+  session that runs in tmux, a claude started with `cck claude` (see
+  [Restarting without tmux](#restarting-without-tmux)), and a remote-control
+  started from a shell, which moves to a new tmux session. A plain `claude`
+  outside tmux cannot be restarted.
 - cck reads files that Claude Code does not document as stable. After a Claude
   Code update some values may show `unknown`.
 

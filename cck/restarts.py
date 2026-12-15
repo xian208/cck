@@ -114,6 +114,10 @@ def lines(p, again="pressing A again later"):
                     "  + %s (same remote-control)" % a)
             for a, why, _ in rows]
     out.append("")
+    moves = [move_line(pl) for pl in p["plans"] if pl.get("via") == "move"]
+    for m in moves:
+        out += _tui.wrap(m, 70)
+    out += [""] if moves else []
     out += skipped_lines(p)
     checking = p["checking"]
     if checking:
@@ -121,6 +125,45 @@ def lines(p, again="pressing A again later"):
             ", ".join(checking), again, "it" if len(checking) == 1 else "them",
             "it needs" if len(checking) == 1 else "they need"), 70)
     return out
+
+
+def move_line(pl):
+    """What happens to a remote-control outside tmux that plan pl restarts."""
+    return ("%s: its remote-control is not in tmux, so it moves to a new tmux session "
+            "%s (its terminal goes back to the shell; t or tmux attach shows it)"
+            % (pl["names"], one(pl["session"])))
+
+
+def how_lines(pl):
+    """What restarting plan pl does, for R's question."""
+    cmd = one(" ".join(pl["argv"]))
+    via = pl.get("via", "tmux")
+    if via == "wrapper":
+        text = ("cck asks cck claude to stop claude and run `%s` in the same terminal: "
+                "the same conversation, with skills, plugins, MCP servers and settings "
+                "read again." % cmd)
+    elif via == "move":
+        text = ("cck starts a tmux session %s (same folder and environment), presses "
+                "Ctrl-C in the remote-control's terminal and runs `%s` in the new "
+                "session. It reconnects (the conversation stays) and reads skills, "
+                "plugins, MCP servers and settings again; its old terminal goes back to "
+                "the shell." % (one(pl["session"]), cmd))
+    elif pl.get("kind") == "claude":
+        text = ("cck presses Ctrl-C in tmux pane %s until claude exits, then runs `%s` "
+                "there: the same conversation, with skills, plugins, MCP servers and "
+                "settings read again." % (pl["pane"], cmd))
+    else:
+        text = ("cck presses Ctrl-C in tmux pane %s and runs `%s` there again. It "
+                "reconnects (the conversation stays) and reads skills, plugins, MCP "
+                "servers and settings again." % (pl["pane"], cmd))
+    return _tui.wrap(text, 70)
+
+
+def done_words(pl):
+    """'myapp' or 'myapp (now in tmux session cck-myapp)' after plan pl restarted."""
+    if pl.get("via") == "move":
+        return "%s (now in tmux session %s)" % (pl["names"], one(pl["session"]))
+    return pl["names"]
 
 
 def skipped_lines(p):

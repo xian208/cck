@@ -200,7 +200,10 @@ HELP_TEXT = [
     "                      again: a remote-control reconnects its sessions, a",
     "                      claude typed there runs as claude --resume <id>",
     "                      (conversations stay) with skills, MCP and settings",
-    "                      read again; asks for y, all idle",
+    "                      read again; asks for y, all idle. Outside tmux: a",
+    "                      claude started with cck claude restarts in its own",
+    "                      terminal; a remote-control started from a shell",
+    "                      moves to a new tmux session (cck-<its name>)",
     "  A                   R for every idle session marked !, after one y",
     "  Without this screen the same, after y (--yes: no question, --dry-run:",
     "  only the list): cck restart (A), cck skill on|off NAME and",
@@ -3710,7 +3713,7 @@ class App:
     def _do_restarts(self, plans):
         """y: restart each plan whose sessions are all still idle, one after another."""
         done = restarts.run(plans, lambda: self.sessions)   # the list as it is now
-        ok = [pl["names"] for pl, err in done if err is None]
+        ok = [restarts.done_words(pl) for pl, err in done if err is None]
         out = [err for _, err in done if err is not None]
         self.status = "; ".join(
             (["restarted %s: back in a few seconds" % ", ".join(ok)] if ok else []) + out)
@@ -3728,15 +3731,7 @@ class App:
             return
         names = ", ".join(resolve.session_display(x) for x in under)
         lines = ["Restart %s?" % names, ""]
-        cmd = " ".join(plan["argv"])
-        if plan.get("kind") == "claude":
-            lines += wrap("cck presses Ctrl-C in tmux pane %s until claude exits, then runs "
-                          "`%s` there: the same conversation, with skills, plugins, MCP "
-                          "servers and settings read again." % (plan["pane"], cmd), 70)
-        else:
-            lines += wrap("cck presses Ctrl-C in tmux pane %s and runs `%s` there again. It "
-                          "reconnects (the conversation stays) and reads skills, plugins, MCP "
-                          "servers and settings again." % (plan["pane"], cmd), 70)
+        lines += restarts.how_lines(plan)
         ups = sorted({u for u in (resolve.version_update(x.version) for x in under) if u})
         if ups:
             lines += [""] + ["Claude Code " + u for u in ups]

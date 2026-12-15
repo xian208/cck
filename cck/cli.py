@@ -18,6 +18,7 @@ from . import (
     sources,
     switchcmd,
     tui,
+    wrap,
 )
 from .model import DIFF_UNEXPLAINED, LAYER_BUNDLED, NOT_TRUSTED, UNKNOWN, ContextStart
 from .sources import _plural
@@ -1022,6 +1023,10 @@ def build_parser():
         (("query",), dict(nargs="*",
                           help="only sessions whose name, folder or id has all these words")),
         *change, dirs=False)
+    sub.add_parser("claude", add_help=False, help=(
+        "claude [its options...]: run claude here so that cck can restart it (R, A, "
+        "cck restart) without tmux, in this terminal with --resume; "
+        "alias claude='cck claude' to always do it"))
     cmd("skill", "turn skills on or off in a directory (.claude/settings.local.json), "
                  "after y",
         (("action",), dict(choices=("on", "off"))),
@@ -1064,6 +1069,9 @@ class CleanWriter:
 
 def main(argv=None, out=None):
     out = out or sys.stdout
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["claude"]:   # its options are claude's, not cck's
+        return wrap.main(argv[1:])
     args = build_parser().parse_args(argv)
     if not getattr(args, "json", False):
         out = CleanWriter(out)

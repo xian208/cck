@@ -1,0 +1,319 @@
+"""Restarting sessions outside tmux: a claude run by cck claude (the wrapper restarts it
+in its own terminal on SIGUSR1) and a remote-control started from a shell (moved to a
+new tmux session, which is made before anything is stopped)."""
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from cck import remote, restarts
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SID = "a13b440b-e066-476c-996a-336b22a380bd"
+OPTS = remote.parse_help_options("""Options:
+  -r, --resume [value]                  Resume a conversation by session ID
+  --model <model>                       Model for the current session
+""")
+
+
+class FakeProc(unittest.TestCase):
+    def setUp(self):
+        self.proc = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(remote, "PROC_DIR", self.proc))
+        self.home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": self.home}))
+
+    def write_proc(self, pid, ppid, argv, cwd="/w/a", env=None, pgrp=None, tty=34816,
+                   tpgid=None):
+        d = os.path.join(self.proc, str(pid))
+        os.makedirs(d, exist_ok=True)
+        pgrp = pid if pgrp is None else pgrp
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write("%d (claude) S %d %d %d %d %d" % (
+                pid, ppid, pgrp, pgrp, tty, pgrp if tpgid is None else tpgid))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        with open(os.path.join(d, "environ"), "wb") as f:
+            f.write(b"\0".join(("%s=%s" % kv).encode() for kv in (env or {}).items()) + b"\0")
+        os.symlink(cwd, os.path.join(d, "cwd"))
+        os.makedirs(os.path.join(d, "fd"))
+        os.symlink("/dev/pts/7", os.path.join(d, "fd", "0"))
+
+    def gone(self, pid):
+        import shutil
+        shutil.rmtree(os.path.join(self.proc, str(pid)), ignore_errors=True)
+
+
+class WrapperPlanTest(FakeProc):
+    def test_claude_under_cck_claude_restarts_through_it(self):
+        self.write_proc(700, 1, ["python3"])
+        self.write_proc(950, 700, ["claude", "--model", "opus", "fix it"],
+                        env={"CCK_WRAPPER": "700"})
+        with mock.patch.object(remote, "claude_options", return_value=OPTS):
+            plan = remote.restart_plan(950, None, SID)
+        self.assertEqual(plan["via"], "wrapper")
+        self.assertEqual(plan["wrapper"], 700)
+        self.assertEqual(plan["argv"], ["claude", "--model", "opus", "--resume", SID])
+
+    def test_wrapper_must_be_the_parent(self):
+        # a claude started from a shell inside a wrapped claude inherits CCK_WRAPPER
+        self.write_proc(950, 800, ["claude"], env={"CCK_WRAPPER": "700"})
+        self.assertIsNone(remote.wrapper_of(950))
+        self.assertEqual(remote.restart_plan(950, None, SID),
+                         "it does not run in tmux or under cck claude")
+
+    def test_restart_asks_the_wrapper_and_waits_for_the_new_claude(self):
+        self.write_proc(700, 1, ["python3"])
+        self.write_proc(950, 700, ["claude"], env={"CCK_WRAPPER": "700"})
+        os.makedirs(os.path.join(self.proc, "700", "task", "700"))
+        children = os.path.join(self.proc, "700", "task", "700", "children")
+        sent = []
+
+        def kill(pid, sig):
+            sent.append((pid, sig))
+            self.gone(950)
+            with open(children, "w") as f:
+                f.write("951 ")
+        plan = {"pid": 950, "wrapper": 700, "via": "wrapper", "kind": "claude",
+                "argv": ["claude", "--resume", SID], "cwd": "/w/a"}
+        with mock.patch.object(remote.os, "kill", side_effect=kill):
+            self.assertIsNone(remote.restart(plan, wait=2))
+        self.assertEqual(sent, [(700, signal.SIGUSR1)])
+
+    def test_wrapper_gone_after_claude_stopped_is_an_error(self):
+        self.write_proc(700, 1, ["python3"])
+        self.write_proc(950, 700, ["claude"], env={"CCK_WRAPPER": "700"})
+        plan = {"pid": 950, "wrapper": 700, "via": "wrapper", "kind": "claude",
+                "argv": ["claude"], "cwd": "/w/a"}
+        with mock.patch.object(remote.os, "kill",
+                               side_effect=lambda *a: (self.gone(950), self.gone(700))):
+            self.assertIn("exited without starting it again", remote.restart(plan, wait=2))
+
+    def test_claude_that_does_not_stop_is_reported(self):
+        self.write_proc(700, 1, ["python3"])
+        self.write_proc(950, 700, ["claude"], env={"CCK_WRAPPER": "700"})
+        plan = {"pid": 950, "wrapper": 700, "via": "wrapper", "kind": "claude",
+                "argv": ["claude"], "cwd": "/w/a"}
+        with mock.patch.object(remote.os, "kill"):
+            self.assertIn("did not stop", remote.restart(plan, wait=0.3))
+
+
+class MovePlanTest(FakeProc):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(remote.shutil, "which", return_value="/bin/tmux"))
+        self.write_proc(900, 500, ["claude", "remote-control", "--name", "a b"],
+                        env={"PATH": "/bin", "SECRET": "s3", "TERM": "xterm-kitty",
+                             "WINDOWID": "1"})
+        self.write_proc(950, 900, ["claude", "--print"])
+
+    def plan(self):
+        return remote.restart_plan(950, None, SID)
+
+    def test_remote_control_from_a_shell_moves(self):
+        p = self.plan()
+        self.assertEqual((p["via"], p["session"], p["tty"]), ("move", "cck-a-b", "/dev/pts/7"))
+        self.assertNotIn("env", p)   # read only at y, never shown or kept
+
+    def test_not_the_foreground_job_of_a_terminal(self):
+        self.gone(900)
+        self.write_proc(900, 1, ["claude", "remote-control"], pgrp=880)   # a script's
+        self.assertIn("not started from a terminal's shell", self.plan())
+        self.gone(900)
+        self.write_proc(900, 1, ["claude", "remote-control"], tty=0)   # systemd
+        self.assertIn("not started from a terminal's shell", self.plan())
+
+    def test_no_tmux(self):
+        with mock.patch.object(remote.shutil, "which", return_value=None):
+            self.assertIn("tmux is not installed", self.plan())
+
+    def run_move(self, new_session_out="cck-a-b\t%9\t1234", stops=True):
+        calls = []
+
+        def tmux(*a):
+            calls.append(a)
+            if a[0] == "has-session":
+                return None
+            if a[0] == "new-session":
+                self.launch = a[-1]
+                return new_session_out
+            return ""
+
+        def killpg(pid, sig):
+            calls.append(("killpg", pid, sig))
+            if stops:
+                self.gone(900)
+        p = self.plan()
+        with mock.patch.object(remote, "_tmux", side_effect=tmux), \
+                mock.patch.object(remote.os, "killpg", side_effect=killpg), \
+                mock.patch("builtins.open", side_effect=self._no_tty(open)):
+            err = remote.restart(p, wait=0.5)
+        return err, calls, p
+
+    def _no_tty(self, real):
+        def fake(path, *a, **k):
+            if path == "/dev/pts/7":
+                self.told = True
+                return real(os.devnull, *a, **k)
+            return real(path, *a, **k)
+        return fake
+
+    def test_tmux_session_made_before_the_remote_control_is_stopped(self):
+        err, calls, p = self.run_move()
+        self.assertIsNone(err)
+        kinds = [c[0] for c in calls]
+        self.assertLess(kinds.index("new-session"), kinds.index("killpg"))
+        self.assertEqual(calls[kinds.index("killpg")][1:], (900, signal.SIGINT))
+        typed = [c for c in calls if c[:2] == ("send-keys", "-t")]
+        self.assertEqual(typed[0], ("send-keys", "-t", "%9", "-l",
+                                    "cd /w/a && claude remote-control --name 'a b'"))
+        self.assertEqual(p["session"], "cck-a-b")
+        self.assertTrue(self.told)
+        self.assertEqual(restarts.done_words(dict(p, names="a b")),
+                         "a b (now in tmux session cck-a-b)")
+        # the environment went through a private file, never a command line
+        self.assertFalse(any("s3" in " ".join(c[1:]) for c in calls if c[0] != "killpg"))
+        mode = stat.S_IMODE(os.stat(self.launch).st_mode)
+        self.assertEqual(mode, 0o600)
+        with open(self.launch) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["env"], {"PATH": "/bin", "SECRET": "s3"})   # no TERM, WINDOWID
+        self.assertEqual(saved["cwd"], "/w/a")
+
+    def test_tmux_fails_nothing_is_stopped(self):
+        err, calls, _ = self.run_move(new_session_out=None)
+        self.assertIn("nothing done", err)
+        self.assertNotIn("killpg", [c[0] for c in calls])
+        self.assertFalse(os.path.exists(self.launch))
+
+    def test_remote_control_does_not_stop_the_new_session_goes(self):
+        err, calls, _ = self.run_move(stops=False)
+        self.assertIn("did not stop", err)
+        self.assertIn(("kill-session", "-t", "=cck-a-b"), calls)
+        self.assertFalse(os.path.exists(self.launch))
+        self.assertNotIn("send-keys", [c[0] for c in calls])
+
+    def test_launcher_runs_the_shell_with_the_saved_environment(self):
+        d = self.enterContext(tempfile.TemporaryDirectory())
+        f = os.path.join(d, "l.json")
+        with open(f, "w") as fh:
+            json.dump({"env": {"SHELL": "/usr/bin/env", "KEEP": "1", "PATH": os.environ.get(
+                "PATH", "/usr/bin:/bin")}, "cwd": d}, fh)
+        out = subprocess.run([sys.executable, "-c", remote.LAUNCH, f], capture_output=True,
+                             text=True, timeout=10, check=True,
+                             env={"TMUX": "/tmp/t,1,0", "TMUX_PANE": "%9", "TERM": "tmux",
+                                  "OTHER": "no"})
+        env = dict(ln.split("=", 1) for ln in out.stdout.splitlines() if "=" in ln)
+        self.assertEqual((env.get("KEEP"), env.get("TMUX_PANE"), env.get("TERM")),
+                         ("1", "%9", "tmux"))
+        self.assertNotIn("OTHER", env)
+        self.assertFalse(os.path.exists(f))
+
+
+FAKE_CLAUDE = textwrap.dedent("""\
+    import json, os, signal, sys, time
+    log, home = os.environ["FAKE_LOG"], os.environ["HOME"]
+    if "--help" in sys.argv:
+        print("Options:")
+        print("  -r, --resume [value]                  Resume a conversation")
+        print("  --model <model>                       Model")
+        sys.exit(0)
+    d = os.path.join(home, ".claude", "sessions")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "%d.json" % os.getpid()), "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": "SID"}, f)
+    signal.signal(signal.SIGINT, lambda *a: sys.exit(0))
+    with open(log, "a") as f:
+        f.write(json.dumps([os.getpid(), os.getppid(), sys.argv[1:],
+                            os.environ.get("CCK_WRAPPER"), os.getcwd()]) + "\\n")
+    while True:
+        time.sleep(0.1)
+""").replace("SID", SID)
+
+
+class WrapperRunTest(unittest.TestCase):
+    """cck claude itself, with a stand-in claude (argv[0] "claude", as the real one)."""
+
+    def setUp(self):
+        self.d = self.enterContext(tempfile.TemporaryDirectory())
+        self.bin = os.path.join(self.d, "bin")
+        os.makedirs(self.bin)
+        with open(os.path.join(self.d, "fake.py"), "w") as f:
+            f.write(FAKE_CLAUDE)
+        claude = os.path.join(self.bin, "claude")
+        with open(claude, "w") as f:
+            f.write("#!/bin/bash\nexec -a claude %s %s \"$@\"\n" % (
+                sys.executable, os.path.join(self.d, "fake.py")))
+        os.chmod(claude, 0o755)
+        self.log = os.path.join(self.d, "log")
+        self.work = os.path.join(self.d, "work")
+        os.makedirs(self.work)
+        env = dict(os.environ, HOME=self.d, FAKE_LOG=self.log,
+                   PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        env.pop("CCK_CLAUDE_BIN", None)
+        self.wrapper = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "bin", "cck"), "claude", "--model", "opus",
+             "hello"], cwd=self.work, env=env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self._stop)
+
+    def _stop(self):
+        if self.wrapper.poll() is None:
+            self.wrapper.kill()
+            self.wrapper.wait()
+        self.wrapper.stderr.close()
+        for run in self.runs():
+            try:
+                os.kill(run[0], signal.SIGKILL)
+            except OSError:
+                pass
+
+    def runs(self, n=0, timeout=10):
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                with open(self.log) as f:
+                    out = [json.loads(ln) for ln in f if ln.strip()]
+            except OSError:
+                out = []
+            if len(out) >= n or time.monotonic() > end:
+                return out
+            time.sleep(0.05)
+
+    def test_sigusr1_resumes_in_place_and_a_normal_exit_ends_it(self):
+        first = self.runs(1)[0]
+        self.assertEqual(first[1:4], [self.wrapper.pid, ["--model", "opus", "hello"],
+                                      str(self.wrapper.pid)])
+        os.kill(self.wrapper.pid, signal.SIGUSR1)
+        second = self.runs(2)[1]
+        self.assertEqual(second[2], ["--model", "opus", "--resume", SID])
+        self.assertEqual(second[1], self.wrapper.pid)
+        self.assertEqual(os.path.realpath(second[4]), os.path.realpath(self.work))
+        # the user quits: no restart, the wrapper exits with claude's code
+        os.kill(second[0], signal.SIGINT)
+        self.assertEqual(self.wrapper.wait(timeout=10), 0)
+        self.assertIn("cck: restarting claude:", self.wrapper.stderr.read())
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_claude_ended_by_a_signal_ends_the_wrapper_the_same_way(self):
+        first = self.runs(1)[0]
+        os.kill(first[0], signal.SIGTERM)
+        self.assertEqual(self.wrapper.wait(timeout=10), -signal.SIGTERM)
+
+    def test_ctrl_c_to_the_group_does_not_end_the_wrapper(self):
+        self.runs(1)
+        os.kill(self.wrapper.pid, signal.SIGINT)   # as the terminal sends it to both
+        time.sleep(0.5)
+        self.assertIsNone(self.wrapper.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()

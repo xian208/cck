@@ -23,7 +23,8 @@ def _sessions(query):
 
 def _json_plan(p):
     def one(pl):
-        return {k: pl.get(k) for k in ("names", "sids", "kind", "pane", "argv", "cwd")}
+        return {k: pl.get(k) for k in ("names", "sids", "kind", "via", "pane", "session",
+                                       "argv", "cwd")}
     return {"restart": [one(pl) for pl in p["plans"]],
             "rows": [dict({"name": a, "reasons": why}, **({"with": w} if w else {}))
                      for a, why, w in p["rows"]],
@@ -74,12 +75,13 @@ def main(args, out, err=None, inp=None):
     # the same remote-control since the question or the restart before it
     done = restarts.run(p["plans"], resolve.session_list)
     if args.json:
-        data["results"] = [{"names": pl["names"], "restarted": e is None, "error": e}
-                           for pl, e in done]
+        data["results"] = [dict({"names": pl["names"], "restarted": e is None, "error": e},
+                                **({"session": pl["session"]} if pl.get("via") == "move"
+                                   else {})) for pl, e in done]
         _show(raw, True, data, text)
     else:
         for pl, e in done:
-            out.write(("restarted %s\n" % pl["names"]) if e is None else e + "\n")
+            out.write(("restarted %s\n" % restarts.done_words(pl)) if e is None else e + "\n")
     return 1 if any(e is not None for _, e in done) else 0
 
 

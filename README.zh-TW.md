@@ -110,11 +110,35 @@ cck 自己修改設定檔之前，會先把原檔備份到 `~/.cache/cck/backup/
 為了計算 token，cck 會在背景執行 Claude Code 的 `/context`，不會呼叫模型，也不會留下
 session。如果資料夾還沒有被你信任，又有自己的 Claude 設定，cck 會先問你。
 
+## 不在 tmux 裡也能重啟
+
+cck 沒辦法在不屬於它的終端機裡打字，所以不在 tmux 裡的 session 用下面兩種方式重啟：
+
+```sh
+alias claude='cck claude'      # 放進 ~/.bashrc：之後開的 claude 都能重啟
+claude --permission-mode auto  # 用法和原本一樣
+```
+
+`cck claude` 在同一個終端機執行 claude 並等它結束。cck 要重啟時，它會停掉 claude，
+在同一個終端機、同一個資料夾用 `--resume` 再開一次：
+
+```
+cck: restarting claude: /home/you/.local/bin/claude --permission-mode auto --resume 1a2b3c4d-…
+```
+
+從 shell 開、不在 tmux 裡的 `claude remote-control`，重啟時會搬進一個新的 tmux
+session，名稱是 `cck-<它的 --name>`，資料夾和環境變數都不變。原本的終端機回到
+shell，並顯示它搬到哪裡；用 `tmux attach -t cck-myapp`（或在 cck 按 `t`）就能看到。
+之後的重啟都在那個 tmux session 裡進行。
+
 ## 限制
 
 - 為 Linux 設計。在 macOS 上找不到 remote-control session，也不能重啟 session，因為這些功能需要
   `/proc`；其他功能沒有測試過。
-- 按 `t`、`R`、`A` 或執行 `cck restart`，需要 session 在 tmux 裡執行。
+- 按 `t` 需要 session 在 tmux 裡執行。`R`、`A` 和 `cck restart` 能重啟在 tmux 裡的
+  session、用 `cck claude` 開的 claude（見[不在 tmux 裡也能重啟](#不在-tmux-裡也能重啟)），
+  以及從 shell 開的 remote-control（會搬進新的 tmux session）。不在 tmux 裡、直接開的
+  `claude` 不能重啟。
 - cck 讀取的檔案，有些不是 Claude Code 公開保證的格式。Claude Code 更新後，部分數值可能會顯示
   `unknown`。
 

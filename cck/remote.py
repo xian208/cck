@@ -8,8 +8,12 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import statistics
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -296,46 +300,116 @@ def resume_argv(argv, session_id, opts):
     return out + ["--resume", session_id]
 
 
+WRAPPER_ENV = "CCK_WRAPPER"   # cck claude sets it to its pid in the claude it runs
+# Terminal variables of the old terminal that a new tmux pane sets itself, or that
+# would point at the old terminal.
+TERMINAL_VARS = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "WINDOWID",
+                 "TMUX", "TMUX_PANE", "SSH_TTY", "STY", "VTE_VERSION", "KONSOLE_VERSION",
+                 "WT_SESSION", "ITERM_SESSION_ID", "TERM_SESSION_ID", "GNOME_TERMINAL_SCREEN")
+# Run in a new tmux pane: the saved environment (but the pane's own TMUX*, TERM and
+# COLORTERM), the saved folder, then the user's shell; the file is deleted first.
+LAUNCH = ("import json,os,sys\n"
+          "p=sys.argv[1]\n"
+          "f=open(p);d=json.load(f);f.close();os.unlink(p)\n"
+          "e=d['env']\n"
+          "e.update({k:v for k,v in os.environ.items() if k.startswith('TMUX') "
+          "or k in ('TERM','COLORTERM')})\n"
+          "os.chdir(d['cwd'])\n"
+          "sh=e.get('SHELL') or '/bin/sh'\n"
+          "os.execve(sh,[sh],e)\n")
+
+
 def restart_plan(pid, tmux, session_id=None):
     """How to restart session pid in tmux pane tmux ("0:@0.%0"): its
     remote-control (run again, it reconnects), or a claude started in the pane
     (exited, then "claude --resume <session_id>"): {"pid", "argv", "cwd",
-    "pane", "shell", "kind": "bridge" | "claude"}, or the reason it cannot."""
+    "pane", "shell", "kind": "bridge" | "claude", "via": "tmux"}; a claude run by
+    cck claude ("via": "wrapper", "wrapper": its pid); a remote-control started
+    from a shell outside tmux ("via": "move": into a new tmux session, "session":
+    the name asked for); or the reason it cannot."""
     bridge = bridge_of(pid)
     if bridge is None:
         return _claude_plan(pid, tmux, session_id)
     if not isinstance(tmux, str) or "%" not in tmux:
-        return "its remote-control does not run in tmux"
+        return _move_plan(bridge)
     pane = "%" + tmux.rsplit("%", 1)[1]
     shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
     if not shell or not shell.isdigit() or _stat_field(bridge["pid"], 4) != int(shell):
         return "its remote-control is not the command of tmux pane %s" % pane
     argv = _read_cmdline(bridge["pid"])
-    try:
-        cwd = os.readlink(os.path.join(PROC_DIR, str(bridge["pid"]), "cwd"))
-    except OSError:
-        cwd = None
+    cwd = _read_cwd(bridge["pid"])
     if not argv or cwd is None:
         return "its remote-control cannot be read"
     return {"pid": bridge["pid"], "argv": argv, "cwd": cwd, "pane": pane, "shell": int(shell),
-            "kind": "bridge"}
+            "kind": "bridge", "via": "tmux"}
 
 
-def _claude_plan(pid, tmux, session_id):
-    """restart_plan of a claude typed into a tmux pane's shell."""
-    if not isinstance(tmux, str) or "%" not in tmux:
-        return "it does not run in tmux"
+def _read_cwd(pid):
+    try:
+        return os.readlink(os.path.join(PROC_DIR, str(pid), "cwd"))
+    except OSError:
+        return None
+
+
+def _read_environ(pid):
+    """{name: value} of process pid's environment, or None (bytes kept as surrogates)."""
+    try:
+        with open(os.path.join(PROC_DIR, str(pid), "environ"), "rb") as f:
+            raw = f.read(1 << 22)
+    except OSError:
+        return None
+    out = {}
+    for item in raw.split(b"\0"):
+        k, eq, v = item.partition(b"=")
+        if eq and k:
+            out[os.fsdecode(k)] = os.fsdecode(v)
+    return out
+
+
+def wrapper_of(pid):
+    """The pid of the cck claude that runs claude pid (its parent, which put its own
+    pid in claude's CCK_WRAPPER), or None."""
+    parent = _stat_field(pid, 4)
+    env = _read_environ(pid) or {}
+    if parent and parent > 1 and env.get(WRAPPER_ENV) == str(parent):
+        return parent
+    return None
+
+
+def tmux_name(name):
+    """The tmux session a moved remote-control asks for: cck-<its --name>."""
+    return "cck-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", name or "").strip("-")
+                     or "remote-control")
+
+
+def _move_plan(bridge):
+    """restart_plan of a remote-control typed into a shell outside tmux."""
+    pid = bridge["pid"]
+    if shutil.which("tmux") is None:
+        return "its remote-control does not run in tmux, and tmux is not installed to " \
+               "move it there"
+    # Ctrl-C reaches it the same way only when it is the foreground job of a terminal:
+    # not under a supervisor (systemd, a script) that would start it again
+    if not _stat_field(pid, 7) or _stat_field(pid, 5) != pid or _stat_field(pid, 8) != pid:
+        return "its remote-control does not run in tmux, and was not started from a " \
+               "terminal's shell"
+    argv, cwd = _read_cmdline(pid), _read_cwd(pid)
+    if not argv or cwd is None or _read_environ(pid) is None:
+        return "its remote-control cannot be read"
+    try:
+        tty = os.readlink(os.path.join(PROC_DIR, str(pid), "fd", "0"))
+    except OSError:
+        tty = None
+    return {"pid": pid, "argv": argv, "cwd": cwd, "kind": "bridge", "via": "move",
+            "session": tmux_name(bridge.get("name")),
+            "tty": tty if isinstance(tty, str) and tty.startswith("/dev/pts/") else None}
+
+
+def resume_command(pid, session_id):
+    """(argv of claude pid made to resume session_id, its cwd), or why not."""
     if not isinstance(session_id, str) or not re.match(r"^[0-9a-f-]{8,}$", session_id):
         return "its conversation id is not known"
-    pane = "%" + tmux.rsplit("%", 1)[1]
-    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
-    if not shell or not shell.isdigit() or _stat_field(pid, 4) != int(shell):
-        return "it is not the command typed into tmux pane %s" % pane
-    argv = _read_cmdline(pid)
-    try:
-        cwd = os.readlink(os.path.join(PROC_DIR, str(pid), "cwd"))
-    except OSError:
-        cwd = None
+    argv, cwd = _read_cmdline(pid), _read_cwd(pid)
     if not argv or cwd is None:
         return "its command cannot be read"
     if os.path.basename(argv[0]) != "claude" or any(
@@ -345,35 +419,92 @@ def _claude_plan(pid, tmux, session_id):
     if not opts:
         return "claude --help could not be read, so its options cannot be kept"
     new = resume_argv(argv, session_id, opts)
-    if isinstance(new, str):
-        return new
-    return {"pid": pid, "argv": new, "cwd": cwd, "pane": pane, "shell": int(shell),
-            "kind": "claude"}
+    return new if isinstance(new, str) else (new, cwd)
 
 
-def restart(plan, wait=15.0):
-    """Ctrl-C what plan (see restart_plan) runs in its tmux pane until it stops, then
-    run plan's command there: a remote-control reconnects its sessions, a claude
-    resumes its conversation. None, or what went wrong."""
-    # An interactive claude exits on a second Ctrl-C (a first one clears a draft
-    # or asks again): send two, and two more each second and a half it still runs.
-    presses = 2 if plan.get("kind") == "claude" else 1
-    what = "claude" if plan.get("kind") == "claude" else "remote-control"
+def _claude_plan(pid, tmux, session_id):
+    """restart_plan of a claude run by cck claude, or typed into a tmux pane's shell."""
+    wrapper = wrapper_of(pid)
+    if wrapper is None and (not isinstance(tmux, str) or "%" not in tmux):
+        return "it does not run in tmux or under cck claude"
+    r = resume_command(pid, session_id)
+    if isinstance(r, str):
+        return r
+    argv, cwd = r
+    if wrapper is not None:
+        return {"pid": pid, "argv": argv, "cwd": cwd, "kind": "claude", "via": "wrapper",
+                "wrapper": wrapper}
+    pane = "%" + tmux.rsplit("%", 1)[1]
+    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    if not shell or not shell.isdigit() or _stat_field(pid, 4) != int(shell):
+        return "it is not the command typed into tmux pane %s" % pane
+    return {"pid": pid, "argv": argv, "cwd": cwd, "pane": pane, "shell": int(shell),
+            "kind": "claude", "via": "tmux"}
+
+
+def _running(pid):
+    return os.path.exists(os.path.join(PROC_DIR, str(pid)))
+
+
+def _stop(pid, press, wait, every, what):
+    """press() (None, or what went wrong) until process pid is gone: at once, then each
+    every seconds. None, or what went wrong."""
     end = time.monotonic() + wait
     again, first = 0.0, True
-    while first or os.path.exists(os.path.join(PROC_DIR, str(plan["pid"]))):
+    while first or _running(pid):
         now = time.monotonic()
         if now > end:
             return "%s did not stop within %d s; nothing started" % (what, wait)
         if first or now >= again:
             first = False
-            for k in range(presses):
-                if _tmux("send-keys", "-t", plan["pane"], "C-c") is None:
-                    return "tmux could not send Ctrl-C to pane %s" % plan["pane"]
-                if k + 1 < presses:
-                    time.sleep(0.3)
-            again = now + (1.5 if presses > 1 else wait + 1)
+            err = press()
+            if err:
+                return err
+            again = now + every
         time.sleep(0.2)
+    return None
+
+
+def _children(pid):
+    try:
+        with open(os.path.join(PROC_DIR, str(pid), "task", str(pid), "children")) as f:
+            return [int(x) for x in f.read().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def restart(plan, wait=15.0):
+    """Restart what plan (see restart_plan) runs: a remote-control reconnects its
+    sessions, a claude resumes its conversation. None, or what went wrong."""
+    via = plan.get("via", "tmux")
+    if via == "wrapper":
+        return _restart_wrapped(plan, wait)
+    if via == "move":
+        return _restart_moved(plan, wait)
+    return _restart_in_pane(plan, wait)
+
+
+def _restart_in_pane(plan, wait):
+    """Ctrl-C what plan runs in its tmux pane until it stops, then run plan's command
+    there."""
+    # An interactive claude exits on a second Ctrl-C (a first one clears a draft
+    # or asks again): send two, and two more each second and a half it still runs.
+    presses = 2 if plan.get("kind") == "claude" else 1
+    what = "claude" if plan.get("kind") == "claude" else "remote-control"
+
+    def press():
+        for k in range(presses):
+            if _tmux("send-keys", "-t", plan["pane"], "C-c") is None:
+                return "tmux could not send Ctrl-C to pane %s" % plan["pane"]
+            if k + 1 < presses:
+                time.sleep(0.3)
+        return None
+    err = _stop(plan["pid"], press, wait, 1.5 if presses > 1 else wait + 1, what)
+    return err or _type_command(plan, what)
+
+
+def _type_command(plan, what):
+    """Type plan's command (cd first when the pane's shell is elsewhere) into its pane."""
     try:
         here = os.readlink(os.path.join(PROC_DIR, str(plan["shell"]), "cwd"))
     except OSError:
@@ -385,6 +516,99 @@ def restart(plan, wait=15.0):
             or _tmux("send-keys", "-t", plan["pane"], "Enter") is None:
         return "%s stopped, but tmux could not start it again: run %s" % (what, cmd)
     return None
+
+
+def _restart_wrapped(plan, wait):
+    """Ask cck claude (SIGUSR1) to stop its claude and run it again with --resume; done
+    once the old claude is gone and the wrapper runs a new one."""
+    wrapper, pid = plan["wrapper"], plan["pid"]
+    if wrapper_of(pid) != wrapper:
+        return "it no longer runs under cck claude; nothing done"
+    try:
+        os.kill(wrapper, signal.SIGUSR1)
+    except OSError as e:
+        return "cck claude could not be asked to restart it (%s)" % e.strerror
+    err = _stop(pid, lambda: None, wait, wait + 1, "claude")
+    if err:
+        return err.replace("nothing started", "cck claude did not stop it")
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        if not _running(wrapper):
+            return "claude stopped, and cck claude exited without starting it again"
+        if any(c != pid for c in _children(wrapper)):
+            return None
+        time.sleep(0.2)
+    return "claude stopped, but cck claude did not start it again within 10 s"
+
+
+def _private_dir():
+    d = os.path.join(sources.cache_dir(), "restart")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    return d
+
+
+def _restart_moved(plan, wait):
+    """Make a tmux session whose shell has the remote-control's environment and folder,
+    then Ctrl-C the remote-control (its process group, as a typed Ctrl-C) and type its
+    command into the new pane. Nothing is stopped when tmux cannot start."""
+    pid = plan["pid"]
+    env = _read_environ(pid)
+    if env is None:
+        return "its remote-control cannot be read; nothing done"
+    env = {k: v for k, v in env.items() if k not in TERMINAL_VARS}
+    try:
+        d = _private_dir()
+        fd, launch = tempfile.mkstemp(prefix="launch-", suffix=".json", dir=d)
+        with os.fdopen(fd, "w") as f:   # 0600: the environment may hold secrets
+            json.dump({"env": env, "cwd": plan["cwd"]}, f)
+    except OSError as e:
+        return "cck could not save its environment (%s); nothing done" % e.strerror
+    name = plan.get("session")
+    if not name or _tmux("has-session", "-t", "=" + name) is not None:
+        name = None   # taken: tmux picks one
+    out = _tmux("new-session", "-d", "-P", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}",
+                "-c", plan["cwd"], *(("-s", name) if name else ()),
+                sys.executable, "-c", LAUNCH, launch)
+    parts = (out or "").split("\t")
+    if len(parts) != 3 or not parts[2].isdigit():
+        _unlink(launch)
+        return "tmux could not start a session for it; nothing done"
+    session, pane, shell = parts[0], parts[1], int(parts[2])
+    err = _stop(pid, lambda: _killpg(pid), wait, wait + 1, "remote-control")
+    if err:
+        _tmux("kill-session", "-t", "=" + session)
+        _unlink(launch)
+        return err
+    plan["session"] = session
+    err = _type_command(dict(plan, pane=pane, shell=shell), "remote-control")
+    if err:
+        return err + " (in tmux session %s)" % session
+    if plan.get("tty"):
+        try:
+            with open(plan["tty"], "w") as f:
+                f.write("\ncck: remote-control moved to tmux session %s "
+                        "(tmux attach -t %s)\n" % (session, shlex.quote(session)))
+        except OSError:
+            pass
+    return None
+
+
+def _killpg(pid):
+    try:
+        os.killpg(pid, signal.SIGINT)
+    except ProcessLookupError:
+        return None
+    except OSError as e:
+        return "remote-control could not be sent Ctrl-C (%s)" % e.strerror
+    return None
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def find_sessions():
