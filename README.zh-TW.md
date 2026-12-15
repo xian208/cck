@@ -11,7 +11,7 @@
 
 - **什麼占用了 context**：系統提示、skill、MCP server、agent 和 `CLAUDE.md`
   各用多少 token，可以看專案或單一 session。
-- **session 少了什麼**：啟動之後才改動的 skill 和 MCP server，以及它是不是還在跑舊版 Claude Code。
+- **session 少了什麼**：啟動之後才改動的 skill 和 MCP server，以及它是不是還在跑舊版 Claude Code。新版已自動下載，重啟 session 就會換，不用先 `claude update`。
 - **哪些可以關掉**：占用 token 但很少用到的 plugin、skill 和 MCP server。
 - **磁碟用量**：Claude Code 的舊版本和舊專案資料。
 
@@ -62,6 +62,7 @@ cck
 | `o` | 開關 plugin、skill 或 MCP server |
 | `U` | 復原上一次用 `o` 做的改動 |
 | `R` | 在 session 上：重啟它；在其他地方：重啟 cck |
+| `A` | 一次重啟所有空閒、跑舊版 Claude Code 的 session |
 | `t` | 跳到那個 session 的 tmux 窗格 |
 | `?` | 全部按鍵和說明 |
 | `q` | 離開 |
@@ -80,6 +81,7 @@ cck
 | 在 MCP server 上按 `o` | `~/.claude.json`，只影響那個資料夾 |
 | 在 plugin 上按 `u` | 更新它，透過 `claude plugin update` |
 | 在 session 上按 `R` | 停止後重新啟動，對話會保留 |
+| 按 `A` | 同上，套用到所有空閒、跑舊版 Claude Code 的 session（忙碌中的會跳過） |
 | 在 Disk usage 按 `x` | **永久刪除**選取的資料 |
 | 在 remote-control session 上按 `p` | 儲存一份設定組合，也可以加進專案的 `.claude/settings.local.json` |
 
@@ -93,7 +95,7 @@ session。如果資料夾還沒有被你信任，又有自己的 Claude 設定�
 
 - 為 Linux 設計。在 macOS 上找不到 remote-control session，也不能重啟 session，因為這些功能需要
   `/proc`；其他功能沒有測試過。
-- 在 session 上按 `t` 或 `R`，需要那個 session 在 tmux 裡執行。
+- 按 `t`、`R` 或 `A`，需要 session 在 tmux 裡執行。
 - cck 讀取的檔案，有些不是 Claude Code 公開保證的格式。Claude Code 更新後，部分數值可能會顯示
   `unknown`。
 

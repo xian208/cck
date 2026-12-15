@@ -13,7 +13,8 @@ skills and MCP servers on or off from the same screen.
 - **What takes up context**: system prompt, skills, MCP servers, agents and
   `CLAUDE.md`, in tokens, for a project or a session.
 - **What a session is missing**: skills and MCP servers you changed after it
-  started, and whether it runs an older Claude Code.
+  started, and whether it runs an older Claude Code. Auto-update has already
+  downloaded the newer one; a restart switches to it, no `claude update` needed.
 - **What you could turn off**: plugins, skills and MCP servers that cost tokens
   but are rarely used.
 - **Disk use**: old versions and old project data of Claude Code.
@@ -66,6 +67,7 @@ user settings. That is only information.
 | `o` | turn a plugin, skill or MCP server on or off |
 | `U` | undo the last change made with `o` |
 | `R` | on a session: restart it; elsewhere: restart cck |
+| `A` | restart every idle session on an older Claude Code |
 | `t` | go to the session's tmux pane |
 | `?` | all keys and details |
 | `q` | quit |
@@ -85,6 +87,7 @@ each one asks you first:
 | `o` on an MCP server | `~/.claude.json`, for that folder only |
 | `u` on a plugin | updates it, through `claude plugin update` |
 | `R` on a session | stops it and starts it again with the same conversation |
+| `A` | the same, for every idle session on an older Claude Code (busy ones are skipped) |
 | `x` in Disk usage | deletes the selected data **for good** |
 | `p` on a remote-control session | saves a settings profile, and can add it to the project's `.claude/settings.local.json` |
 
@@ -100,7 +103,7 @@ own Claude settings, it asks first.
 
 - Made for Linux. On macOS, finding remote-control sessions and restarting
   sessions do not work, because they need `/proc`; the rest is untested.
-- `t` and `R` on a session need that session to run in tmux.
+- `t`, `R` and `A` need the sessions to run in tmux.
 - cck reads files that Claude Code does not document as stable. After a Claude
   Code update some values may show `unknown`.
 

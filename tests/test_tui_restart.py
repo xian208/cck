@@ -128,6 +128,85 @@ class UpdateShownTest(Base):
         self.assertNotIn("→", title("2.1.346", 90))
 
 
+class RestartOldTest(Base):
+    """A restarts every idle session on an older Claude Code, after y."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(
+            resolve, "version_behind", lambda v: "2.1.347" if v == "2.1.346" else None))
+        self.app = tui.App(self.server)
+        self.app.poll(now=0)
+        self.ss = self.app.sessions
+        self.assertGreaterEqual(len(self.ss), 2)
+        for i, s in enumerate(self.ss):
+            s.state, s.pid, s.version = "idle", 901 + i, "2.1.347"
+
+    def plans(self, s):
+        return dict(PLAN, pid=1000 + s.pid)
+
+    def press_A(self, bridge=None):
+        by_pid = {s.pid: s for s in self.ss}
+        with mock.patch.object(remote, "restart_plan",
+                               side_effect=lambda pid, *a: self.plans(by_pid[pid])), \
+                mock.patch.object(remote, "bridge_of", side_effect=bridge or (lambda p: None)):
+            self.app.handle_key("A")
+
+    def test_no_old_session(self):
+        self.assertNotIn("A restart old", self.app.keys_text(W))
+        self.press_A()
+        self.assertIsNone(self.app.overlay)
+        self.assertIn("no session runs an older", self.app.status)
+
+    def test_lists_old_skips_busy_and_y_restarts(self):
+        a, b = self.ss[0], self.ss[1]
+        a.version = b.version = "2.1.346"
+        b.state = "busy"
+        self.assertIn("A restart old", self.app.keys_text(W))
+        self.press_A()
+        text = "\n".join(self.app.overlay[1])
+        self.assertIn("Restart 1 session?", text)
+        self.assertIn("2.1.346 → 2.1.347", text)
+        self.assertIn("Already downloaded", text)
+        self.assertIn("Skipped, busy: " + resolve.session_display(b), text)
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            self.app.handle_key("y")
+        self.assertEqual([c[0][0]["pid"] for c in run.call_args_list], [1000 + a.pid])
+        self.assertIn("restarted", self.app.status)
+
+    def test_cancel(self):
+        self.ss[0].version = "2.1.346"
+        self.press_A()
+        with mock.patch.object(remote, "restart") as run:
+            self.app.handle_key("n")
+        run.assert_not_called()
+        self.assertEqual(self.app.status, "nothing changed")
+
+    def test_same_remote_control_once_and_busy_skips_the_group(self):
+        a, b = self.ss[0], self.ss[1]
+        a.version = "2.1.346"
+        self.plans = lambda s: PLAN   # both under remote-control 900
+        bridge = lambda p: {"pid": 900} if p in (a.pid, b.pid) else None
+        self.press_A(bridge)
+        text = "\n".join(self.app.overlay[1])
+        self.assertIn("+ %s (same remote-control)" % resolve.session_display(b), text)
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            self.app.handle_key("y")
+        self.assertEqual(run.call_count, 1)
+        b.state = "busy"
+        self.press_A(bridge)
+        self.assertIsNone(self.app.overlay)
+        self.assertIn("busy: " + resolve.session_display(b), self.app.status)
+
+    def test_failure_is_said(self):
+        self.ss[0].version = "2.1.346"
+        self.press_A()
+        with mock.patch.object(remote, "restart", return_value="tmux is gone"):
+            self.app.handle_key("y")
+        self.assertIn("tmux is gone", self.app.status)
+        self.assertNotIn("restarted", self.app.status)
+
+
 class RemoteRestartTest(unittest.TestCase):
     def setUp(self):
         import tempfile

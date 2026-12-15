@@ -448,10 +448,11 @@ class VersionBehindTest(Base):
             self.assertIn(" !", tui.left_text(x, 24, self.home, False))
         select_item(app, "session", lambda it: it["session"].session_id == F.SID_BG)
         text = app.detail_text(400)
-        self.assertIn("old version %s (%s installed)" % (F.CC_VERSION, NEW_VERSION), text)
-        self.assertIn("a restart moves it to %s" % NEW_VERSION, explained(app))
+        self.assertIn("Claude Code %s → %s" % (F.CC_VERSION, NEW_VERSION), text)
+        self.assertIn("%s is already downloaded (auto-update): a restart switches to it"
+                      % NEW_VERSION, explained(app))
         # within the panel's first 3 lines at 80 columns
-        self.assertIn("old version", " ".join(app.detail_lines(77, 3)))
+        self.assertIn("→ %s" % NEW_VERSION, " ".join(app.detail_lines(77, 3)))
 
     def test_no_mark_when_current(self):
         os.remove(self.fx.path(".local", "share", "claude", "versions", NEW_VERSION))

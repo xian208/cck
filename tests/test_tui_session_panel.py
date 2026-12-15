@@ -139,7 +139,7 @@ class SessionPanelTest(PanelChecks, Base):
                 self.assertEqual("Claude Code 2.1.317" in out[0][0], w == 117, out)
                 self.assertTrue(out[1][0].startswith("! restart"), out)
                 self.assertIn("drops 30 skills", out[1][0])
-                self.assertIn("old version 2.1.317 (2.1.339 installed)", out[1][0])
+                self.assertIn("Claude Code 2.1.317 → 2.1.339", out[1][0])
                 self.assertEqual(out[1][1], "warn")
                 self.assertTrue(out[2][0].startswith(
                     "1 skill: source not found  \u00b7  10 not compared  \u00b7  background"), out)
@@ -150,7 +150,7 @@ class SessionPanelTest(PanelChecks, Base):
             s.pending = {"+": 0, "-": 0, "?": 0}
             out = tui.session_panel(s, d, "/h", 77)
             self.assertTrue(out[1][0].startswith("! "), out)
-            self.assertIn("2.1.317", out[1][0])
+            self.assertIn("2.1.317 → 2.1.339: downloaded, restart to switch", out[1][0])
 
     def test_reload_note_kept(self):
         s = M.Session(session_id="s", short_id="s", cwd="/h", name="n", state="idle",

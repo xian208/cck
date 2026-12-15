@@ -2485,8 +2485,9 @@ def _str(v):
     return v if isinstance(v, str) else ""
 
 
-VERSION_NOTE = ("bundled skills and account-synced plugin loading depend on the Claude "
-                "Code version; a restart moves it to %s")
+VERSION_NOTE = ("%s is already downloaded (auto-update): a restart switches to it, no "
+                "claude update needed; bundled skills and account-synced plugin loading "
+                "depend on the version")
 
 
 def version_behind(version):
