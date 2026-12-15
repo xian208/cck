@@ -18,7 +18,7 @@ from . import remote, sources
 
 POLL = 0.2       # s between looks at the child and the restart flag
 PRESS_EVERY = 1.5   # s between SIGINTs while claude still runs
-GIVE_UP = 12.0   # s: then the restart is dropped (cck waits 15 s, so it reports it)
+GIVE_UP = 12.0   # s after cck asked: then the restart is dropped (cck waits 15 s)
 DIRECT = ("-p", "--print", "-h", "--help", "-v", "--version")
 
 
@@ -44,13 +44,17 @@ def claude_commands():
     return names
 
 
-def interactive(argv):
+def interactive(argv, err):
     """Does claude argv start an interactive session (one cck can resume)?"""
     if any(a in DIRECT for a in argv):
         return False
     if argv and not argv[0].startswith("-"):   # a prompt, or a subcommand
         cmds = claude_commands()
-        return cmds is not None and argv[0] not in cmds
+        if cmds is None:
+            err.write("cck: claude --help could not be read, so cck cannot tell a prompt "
+                      "from a subcommand: claude runs without cck claude\n")
+            return False
+        return argv[0] not in cmds
     return True
 
 
@@ -58,7 +62,7 @@ def main(argv, err=None):
     """Run claude with argv until it exits on its own: its exit code (or its signal
     again). On SIGUSR1 claude is stopped and the command cck asked for runs."""
     err = err or sys.stderr
-    if os.environ.get(remote.WRAPPER_ENV) == str(os.getppid()):
+    if remote.wrapped_by_itself(os.environ.get(remote.WRAPPER_ENV)):
         err.write("cck: claude runs cck claude again (CCK_CLAUDE_BIN or a claude script "
                   "that calls cck claude); run the real claude\n")
         return 127
@@ -67,7 +71,7 @@ def main(argv, err=None):
         err.write("cck: claude not found on PATH (or it is cck itself)\n")
         return 127
     argv = list(argv)
-    if not interactive(argv):
+    if not interactive(argv, err):
         os.execv(claude, [claude] + argv)
     asked, current = [], []
     signal.signal(signal.SIGUSR1, lambda *_: asked.append(True))
@@ -129,11 +133,13 @@ def _wait(child, asked, err):
         if asked:
             del asked[:]
             if nxt is None:
-                nxt = remote.take_wrap_request(os.getpid(), child.pid)
-                if isinstance(nxt, str):
-                    err.write("\ncck: not restarted: %s\n" % nxt)
-                    nxt = None
-                since, last = now, None
+                req = remote.take_wrap_request(os.getpid(), child.pid)
+                if isinstance(req, str):
+                    err.write("\ncck: not restarted: %s\n" % req)
+                elif req:
+                    # cck's 15 s run from when it wrote the request, so these do too
+                    nxt, last = req[:2], None
+                    since = now - max(0.0, time.time() - req[2])
         if nxt and now - since > GIVE_UP:
             err.write("\ncck: claude did not stop; restart cancelled\n")
             nxt = None

@@ -305,7 +305,8 @@ class RemoteRestartTest(unittest.TestCase):
         self.write_proc(950, 800, ["claude", "--model", "opus", "-c", "fix the bug"])
         with mock.patch.object(remote, "bridge_of", return_value=None), \
                 mock.patch.object(remote, "_tmux", return_value="800"), \
-                mock.patch.object(remote, "claude_options", return_value=OPTS):
+                mock.patch.object(remote, "claude_options", return_value=OPTS), \
+                mock.patch.object(remote.sources, "transcript_path", return_value="/t.jsonl"):
             plan = remote.restart_plan(950, "0:@3.%4", SID)
         self.assertEqual(plan["kind"], "claude")
         self.assertEqual(plan["argv"], ["claude", "--model", "opus", "--resume", SID])

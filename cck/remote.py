@@ -380,6 +380,22 @@ def _read_environ(pid):
     return out
 
 
+def wrapped_by_itself(wrapper):
+    """Was this process started, through no claude, by cck claude pid wrapper (a
+    claude script that runs cck claude again, with or without exec)?"""
+    p = os.getppid()
+    for _ in range(16):
+        if not p or p <= 1:
+            return False
+        if str(p) == str(wrapper):
+            return True
+        args = _read_cmdline(p)
+        if args and is_claude(args):
+            return False   # cck claude typed in a claude's shell: a new session
+        p = _stat_field(p, 4)
+    return False
+
+
 def wrapper_of(pid):
     """The pid of the cck claude that runs claude pid (its parent, which put its own
     pid in claude's CCK_WRAPPER), or None."""
@@ -419,7 +435,9 @@ def _move_plan(bridge):
 
 
 def resume_command(pid, session_id):
-    """(argv of claude pid made to resume session_id, its cwd), or why not."""
+    """(argv of claude pid made to resume session_id, its cwd), or why not. A
+    conversation with no transcript yet (nothing typed) cannot be resumed: claude
+    starts again without --resume (nothing is lost)."""
     if not isinstance(session_id, str) or not re.match(r"^[0-9a-f-]{8,}$", session_id):
         return "its conversation id is not known"
     argv, cwd = _read_cmdline(pid), _read_cwd(pid)
@@ -432,7 +450,11 @@ def resume_command(pid, session_id):
     if not opts:
         return "claude --help could not be read, so its options cannot be kept"
     new = resume_argv(argv, session_id, opts)
-    return new if isinstance(new, str) else (new, cwd)
+    if isinstance(new, str):
+        return new
+    if sources.transcript_path(cwd, session_id) is None:
+        new = new[:-2]   # resume_argv ends with --resume <id>
+    return new, cwd
 
 
 def _claude_plan(pid, tmux, session_id):
@@ -544,9 +566,9 @@ def _wrap_request_path(wrapper):
 
 
 def take_wrap_request(wrapper, child=None):
-    """For cck claude (pid wrapper): (argv, cwd) cck asked it to run in place of its
-    claude child, removed; None when there is none; why not, when it is not for child
-    or too old (a cck that died after writing it)."""
+    """For cck claude (pid wrapper): (argv, cwd, when cck wrote it) cck asked it to run
+    in place of its claude child, removed; None when there is none; why not, when it
+    is not for child or too old (a cck that died after writing it)."""
     try:
         path = _wrap_request_path(wrapper)
     except OSError:
@@ -564,7 +586,7 @@ def take_wrap_request(wrapper, child=None):
         return "the request is not for this claude"
     if not isinstance(data.get("time"), (int, float)) or abs(time.time() - data["time"]) > 30:
         return "the request is too old"
-    return data["argv"], data["cwd"]
+    return data["argv"], data["cwd"], data["time"]
 
 
 def _write_private(data, name=None):
@@ -597,10 +619,16 @@ def _restart_wrapped(plan, wait):
     except OSError as e:
         _unlink(_wrap_request_path(wrapper))
         return "cck claude could not be asked to restart it (%s)" % e.strerror
+    try:
+        return _wait_wrapped(pid, wrapper, wait)
+    finally:
+        _unlink(req)   # read by the wrapper, or not wanted any more
+
+
+def _wait_wrapped(pid, wrapper, wait):
     err = _stop(pid, lambda: None, wait, wait + 1, "claude",
                 tail="cck claude cancelled the restart")
     if err:
-        _unlink(req)
         return err
     end = time.monotonic() + 10
     while time.monotonic() < end:

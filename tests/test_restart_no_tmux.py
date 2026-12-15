@@ -59,11 +59,20 @@ class WrapperPlanTest(FakeProc):
         self.write_proc(700, 1, ["python3"])
         self.write_proc(950, 700, ["claude", "--model", "opus", "fix it"],
                         env={"CCK_WRAPPER": "700"})
-        with mock.patch.object(remote, "claude_options", return_value=OPTS):
+        with mock.patch.object(remote, "claude_options", return_value=OPTS), \
+                mock.patch.object(remote.sources, "transcript_path", return_value="/t.jsonl"):
             plan = remote.restart_plan(950, None, SID)
         self.assertEqual(plan["via"], "wrapper")
         self.assertEqual(plan["wrapper"], 700)
         self.assertEqual(plan["argv"], ["claude", "--model", "opus", "--resume", SID])
+
+    def test_conversation_without_transcript_starts_again_without_resume(self):
+        self.write_proc(700, 1, ["python3"])
+        self.write_proc(950, 700, ["claude", "--model", "opus"], env={"CCK_WRAPPER": "700"})
+        with mock.patch.object(remote, "claude_options", return_value=OPTS), \
+                mock.patch.object(remote.sources, "transcript_path", return_value=None):
+            plan = remote.restart_plan(950, None, SID)
+        self.assertEqual(plan["argv"], ["claude", "--model", "opus"])
 
     def test_wrapper_must_be_the_parent(self):
         # a claude started from a shell inside a wrapped claude inherits CCK_WRAPPER
@@ -231,7 +240,8 @@ class WrapperGiveUpTest(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(wrap, "GIVE_UP", 0.6), mock.patch.object(wrap, "PRESS_EVERY", 0.2), \
                 mock.patch.object(remote, "take_wrap_request",
-                                  return_value=(["claude", "--resume", SID], "/")):
+                                  return_value=(["claude", "--resume", SID], "/",
+                                                time.time())):
             nxt = wrap._wait(child, [True], err)
         self.assertIsNone(nxt)   # it exited later on its own: no restart
         self.assertEqual(child.returncode, 0)
@@ -390,6 +400,13 @@ class WrapperRunTest(unittest.TestCase):
         w = self.start(CCK_WRAPPER=str(os.getpid()))
         self.assertEqual(w.wait(timeout=10), 127)
         self.assertEqual(self.runs(timeout=0), [])
+
+    def test_claude_script_without_exec_refuses_too(self):
+        # wrapper (this test, as CCK_WRAPPER) -> a shell -> cck claude
+        w = subprocess.Popen(["/bin/sh", "-c", '"$0" "$1" claude; exit $?', sys.executable,
+                              os.path.join(ROOT, "bin", "cck")], cwd=self.work,
+                             env=dict(self.env, CCK_WRAPPER=str(os.getpid())))
+        self.assertEqual(w.wait(timeout=10), 127)
 
     def test_claude_ended_by_a_signal_ends_the_wrapper_the_same_way(self):
         self.start()
