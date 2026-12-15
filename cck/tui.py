@@ -3724,13 +3724,13 @@ class App:
     def _ask_restart_session(self, s):
         group = self._restart_group(s)
         if isinstance(group, str):
-            m = restarts.manual(s)
+            m = restarts.manual(s, group)
             if m is None:
                 self.status = "cannot restart %s: %s" % (resolve.session_display(s), group)
                 return
             lines = wrap("cck cannot restart %s: %s." % (m[0], restarts.one(group)), 70)
-            self.overlay = ("restart " + m[0], lines + restarts.manual_lines([m])
-                            + ["", "any key: close"])
+            self.overlay = ("restart " + m[0], lines + restarts.manual_lines(
+                [m], restarts.CMD_W) + ["", CLOSE_TEXT])
             return
         plan, under = group
         busy = [x for x in under if x.state != "idle"]
@@ -3761,14 +3761,14 @@ class App:
             return
         if not p["plans"] and p["manual"]:
             self.overlay = ("restart sessions", ["Nothing cck can restart.", ""]
-                            + restarts.skipped_lines(p) + ["", "any key: close"])
+                            + restarts.skipped_lines(p, restarts.CMD_W) + ["", CLOSE_TEXT])
             return
         if not p["plans"]:
             self.status = "nothing restarted: " + "; ".join(
                 (["busy: " + ", ".join(p["busy"])] if p["busy"] else [])
                 + (["cannot restart: " + ", ".join(p["cannot"])] if p["cannot"] else []))
             return
-        lines = restarts.lines(p)
+        lines = restarts.lines(p, width=restarts.CMD_W)
         lines += ([""] if p["busy"] or p["cannot"] or p["checking"] else []) + [
             "y restart   any other key: cancel"]
         self.overlay = ("restart sessions", lines)

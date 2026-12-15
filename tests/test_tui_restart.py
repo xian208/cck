@@ -1,6 +1,7 @@
 """R restarts cck; the keys line says R once cck's own files changed."""
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -81,13 +82,26 @@ class SessionRestartTest(Base):
             app.handle_key("R")
         self.assertFalse(app.done)
         self.assertIn("cannot restart", app.status)
-        with mock.patch.object(remote, "restart_plan", return_value="it does not run in tmux"), \
-                mock.patch.object(remote, "manual_command", return_value="cd /w && claude -r x"):
+        long = "cd '/w/my dir' && claude --permission-mode auto --model opus --resume " + "a" * 36
+        with mock.patch.object(remote, "restart_plan", return_value=remote.NOT_IN_TMUX), \
+                mock.patch.object(remote, "manual_command", return_value=long):
             app.handle_key("R")
-        text = "\n".join(app.overlay[1])
         self.assertIn("does not run in tmux", " ".join(app.overlay[1]))
-        self.assertIn("    cd /w && claude -r x", text)
         self.assertIsNone(app.session_restart_plan)   # nothing to say y to
+        # at the narrowest screen, the command's lines are not wrapped again, and joined
+        # by the shell as it would (" \\" at each line end) they are the command
+        app.overlay_top = 0
+        screen = app.render(30, tui.MIN_W)
+        cmd = [ln.strip("│ ").rstrip() for ln in screen if ln.strip("│ ").startswith(
+            ("cd ", "--", "claude", "a" * 8))]
+        joined = " ".join(x.removesuffix(" \\") for x in cmd)
+        self.assertEqual(shlex.split(joined), shlex.split(long))
+        # under a supervisor (not one of the by-hand reasons): no command
+        app.overlay = None
+        with mock.patch.object(remote, "restart_plan", return_value="not started from a shell"), \
+                mock.patch.object(remote, "manual_command", return_value=long):
+            app.handle_key("R")
+        self.assertIsNone(app.overlay)
 
     def test_busy_waits(self):
         app = self.app_on_session("busy")

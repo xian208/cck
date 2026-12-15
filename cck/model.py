@@ -55,6 +55,8 @@ plugin_id_ok(plugin_id) -> bool        # set_plugin_enabled would accept it
 same_files(a, b, max_bytes, hidden=False) -> bool | UNKNOWN   # same files, same bytes
 account_source(install_path) -> (marketplace, kind) | None   # of a synced plugin
 plugin_source_version(marketplace, name) -> (version, path) | None   # marketplaces, then code_dirs
+config_path() -> str                   # ~/.config/cck/config.json
+code_dirs() -> list[str]               # $CCK_CODE_DIRS or config "code_dirs"; [] if neither
 purge_project(path) -> (bool, str)     # write exception 3
 update_plugin(plugin_id, marketplace, scope=None, cwd=None) -> (bool, str)   # exception 8
 context_start(dir, refresh=False, allow_untrusted=False, model=None)

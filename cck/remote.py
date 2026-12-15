@@ -319,6 +319,14 @@ LAUNCH = ("import json,os,sys\n"
           "os.execve(sh,[sh],e)\n")
 
 
+# restart_plan's reasons after which the user can restart it by hand (manual_command):
+# it runs in a terminal of its own, not under something that would start it again
+NOT_IN_TMUX = "it does not run in tmux or under cck claude"
+NO_TMUX_TO_MOVE = ("its remote-control does not run in tmux, and tmux is not installed to "
+                   "move it there")
+BY_HAND = (NOT_IN_TMUX, NO_TMUX_TO_MOVE)
+
+
 def restart_plan(pid, tmux, session_id=None):
     """How to restart session pid in tmux pane tmux ("0:@0.%0"): its
     remote-control (run again, it reconnects), or a claude started in the pane
@@ -416,8 +424,7 @@ def _move_plan(bridge):
     """restart_plan of a remote-control typed into a shell outside tmux."""
     pid = bridge["pid"]
     if shutil.which("tmux") is None:
-        return "its remote-control does not run in tmux, and tmux is not installed to " \
-               "move it there"
+        return NO_TMUX_TO_MOVE
     # Ctrl-C reaches it the same way only when it is the foreground job of a terminal:
     # not under a supervisor (systemd, a script) that would start it again
     if not _stat_field(pid, 7) or _stat_field(pid, 5) != pid or _stat_field(pid, 8) != pid:
@@ -478,7 +485,7 @@ def _claude_plan(pid, tmux, session_id):
     """restart_plan of a claude run by cck claude, or typed into a tmux pane's shell."""
     wrapper = wrapper_of(pid)
     if wrapper is None and (not isinstance(tmux, str) or "%" not in tmux):
-        return "it does not run in tmux or under cck claude"
+        return NOT_IN_TMUX
     r = resume_command(pid, session_id)
     if isinstance(r, str):
         return r

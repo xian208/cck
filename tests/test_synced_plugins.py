@@ -146,6 +146,27 @@ class NewerVersionTest(SyncedPluginBase):
         self.checkout("96.0.0", marketplace="c", index_name="my-skills")
         self.assertEqual(self.latest()[0], "96.0.0")
 
+    def test_ambiguous_in_claude_code_marketplaces_stops_there(self):
+        self.checkout("98.0.0", marketplace="a")
+        self.checkout("97.0.0", marketplace="b")
+        self.checkout("96.0.0", where=self.fx.path("src"))
+        self.config(["~/src"])
+        self.assertIs(self.plugin().plugin.latest_status, M.NA)
+
+    def test_plugin_at_the_root_of_its_marketplace(self):
+        repo = self.fx.path(".claude", "plugins", "marketplaces", "root")
+        F._write_json(os.path.join(repo, ".claude-plugin", "marketplace.json"),
+                      {"name": "root", "plugins": [{"name": KIT, "source": "./",
+                                                    "version": "0.1.0"}]})
+        F._write_json(os.path.join(repo, ".claude-plugin", "plugin.json"),
+                      {"name": KIT, "version": "99.0.0"})
+        self.changed()
+        self.assertEqual(self.latest()[0], "99.0.0")   # plugin.json, not the entry
+
+    def test_code_dirs_trimmed_and_absolute_only(self):
+        os.environ[sources.CODE_DIRS_ENV] = " ~/src :rel/dir:/abs "
+        self.assertEqual(sources.code_dirs(), [self.fx.path("src"), "/abs"])
+
     def test_broken_config_means_no_folders(self):
         path = self.fx.path(".config", "cck", "config.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)

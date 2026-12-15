@@ -218,15 +218,25 @@ class RestartCmdTest(Base):
         self.ss[1].tmux = None
         self.enterContext(mock.patch.object(
             remote, "restart_plan", side_effect=lambda pid, tmux, sid:
-            "it does not run in tmux" if tmux is None else self.plan(pid, tmux, sid)))
+            remote.NOT_IN_TMUX if tmux is None else self.plan(pid, tmux, sid)))
         code, out, _ = self.cmd("--dry-run")
-        self.assertIn("Skipped, cannot restart: s2 (it does not run in tmux)", out)
+        self.assertIn("Skipped, cannot restart: s2 (%s)" % remote.NOT_IN_TMUX,
+                      " ".join(out.split()))
         # what to run by hand, when cck can read it
         with mock.patch.object(remote, "manual_command",
                                side_effect=lambda pid, sid: "cd /w && claude --resume " + sid):
             code, out, _ = self.cmd("--dry-run")
             self.assertIn("quit it in its terminal, then run there:\n  s2:\n"
                           "    cd /w && claude --resume " + self.ss[1].session_id, out)
+            data = json.loads(self.cmd("--dry-run", "--json")[1])
+        # two sessions under one remote-control: one command, both names
+        self.ss[0].tmux = None
+        with mock.patch.object(remote, "manual_command", return_value="cd /w && claude rc"):
+            data = json.loads(self.cmd("--dry-run", "--json")[1])
+        self.assertEqual(data["manual"], [{"name": "s1, s2", "command": "cd /w && claude rc"}])
+        self.ss[0].tmux = self.ss[2].tmux
+        with mock.patch.object(remote, "manual_command",
+                               side_effect=lambda pid, sid: "cd /w && claude --resume " + sid):
             data = json.loads(self.cmd("--dry-run", "--json")[1])
         self.assertEqual(data["manual"], [{"name": "s2", "command":
                                            "cd /w && claude --resume " + self.ss[1].session_id}])

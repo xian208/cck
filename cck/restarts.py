@@ -1,6 +1,8 @@
 """Which sessions a restart would change and restarting them: the TUI's A and R and
 cck restart share these."""
 
+import shlex
+
 from . import remote, resolve
 from . import tui as _tui  # text helpers only, looked up at call time
 from .model import DIFF_ADD, DIFF_REMOVE, UNKNOWN
@@ -66,21 +68,58 @@ def group(s, sessions):
 MANUAL_HEAD = "To restart it yourself, quit it in its terminal, then run there:"
 
 
-def manual(s):
-    """(name, the command to run by hand) of a session cck cannot restart, or None."""
+def manual(s, why):
+    """(name, the command to run by hand) of a session cck cannot restart for reason
+    why, or None: only when it runs in a terminal of its own (not under a supervisor
+    that would start a second copy), and its command has nothing that cannot be shown
+    as it is."""
+    if why not in remote.BY_HAND:
+        return None
     cmd = remote.manual_command(s.pid, s.session_id)
-    return (name(s), one(cmd)) if cmd else None
+    return (name(s), cmd) if cmd and cmd == one(cmd) else None
 
 
-def manual_lines(found):
-    """The how-to-restart-it-yourself lines for manual()'s (name, command) pairs."""
+CMD_W = 48   # columns of a command line in the TUI: below MIN_W, so never wrapped again
+
+
+def shell_lines(cmd, width=None):
+    """cmd as is, or split into lines of at most width columns between its words, each
+    but the last ending in " \\" (pasted, the shell joins them again)."""
+    if not width:
+        return [cmd]
+    try:
+        words = [w if w == "&&" else shlex.quote(w) for w in shlex.split(cmd)]
+    except ValueError:
+        return [cmd]
+    lines, cur = [], ""
+    for w in words:
+        if cur and _tui.dwidth(cur + " " + w) > width:
+            lines.append(cur + " \\")
+            cur = w
+        else:
+            cur = (cur + " " + w) if cur else w
+    return lines + [cur]
+
+
+def add_manual(found, m):
+    """Add manual()'s m to found, the sessions of one remote-control under one command."""
+    for i, (names, cmd) in enumerate(found):
+        if cmd == m[1]:
+            found[i] = (names + ", " + m[0], cmd)
+            return
+    found.append(m)
+
+
+def manual_lines(found, width=None):
+    """The how-to-restart-it-yourself lines for (names, command) pairs; width: the TUI's
+    command lines (see shell_lines)."""
     if not found:
         return []
     head = MANUAL_HEAD if len(found) == 1 else \
         "To restart them yourself, quit each in its terminal, then run there:"
     out = ["", head]
     for n, cmd in found:
-        out += ["  " + n + ":", "    " + cmd]
+        out += ["  " + n + ":"] + ["    " + x for x in shell_lines(cmd, width)]
     return out
 
 
@@ -106,8 +145,9 @@ def plan_all(sessions, loading=False, wanted=None):
         g = group(s, sessions)
         if isinstance(g, str):
             cannot.append("%s (%s)" % (name(s), one(g)))
-            m = manual(s)
-            manuals += [m] if m else []
+            m = manual(s, g)
+            if m:
+                add_manual(manuals, m)
             continue
         plan, under = g
         seen.update(id(x) for x in under)
@@ -127,7 +167,7 @@ def plan_all(sessions, loading=False, wanted=None):
             "manual": manuals, "checking": checking, "need": len(need)}
 
 
-def lines(p, again="pressing A again later"):
+def lines(p, again="pressing A again later", width=None):
     """The question's text for plan_all's p (it has plans), without the keys line."""
     rows = p["rows"]
     n = sum(1 for _, why, _ in rows if why)
@@ -141,7 +181,7 @@ def lines(p, again="pressing A again later"):
     for m in moves:
         out += _tui.wrap(m, 70)
     out += [""] if moves else []
-    out += skipped_lines(p)
+    out += skipped_lines(p, width)
     checking = p["checking"]
     if checking:
         out += _tui.wrap("Still checking: %s (%s includes %s if %s a restart)" % (
@@ -188,13 +228,13 @@ def done_words(pl):
     return pl["names"]
 
 
-def skipped_lines(p):
+def skipped_lines(p, width=None):
     out = []
     if p["busy"]:
         out += _tui.wrap("Skipped, busy: " + ", ".join(p["busy"]), 70)
     if p["cannot"]:
         out += _tui.wrap("Skipped, cannot restart: " + ", ".join(p["cannot"]), 70)
-    out += manual_lines(p.get("manual"))
+    out += manual_lines(p.get("manual"), width)
     return out
 
 

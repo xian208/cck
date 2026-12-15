@@ -667,7 +667,9 @@ def config_path():
 
 def code_dirs():
     """Folders that hold source checkouts, from CCK_CODE_DIRS (separated by ":") or
-    else "code_dirs" of ~/.config/cck/config.json, "~" expanded; [] when neither."""
+    else "code_dirs" of ~/.config/cck/config.json: absolute or starting with "~/"
+    (others are left out, as they would depend on the current folder); [] when
+    neither."""
     env = os.environ.get(CODE_DIRS_ENV)
     if env is not None:
         raw = env.split(os.pathsep)
@@ -675,9 +677,13 @@ def code_dirs():
         data = read_json(config_path())
         raw = data.get("code_dirs") if isinstance(data, dict) else None
         raw = raw if isinstance(raw, list) else []
-    h = home()
-    return [os.path.abspath(h + p[1:] if p == "~" or p.startswith("~/") else p)
-            for p in raw if isinstance(p, str) and p.strip()]
+    h, out = home(), []
+    for p in raw:
+        p = p.strip() if isinstance(p, str) else ""
+        p = h + p[1:] if p == "~" or p.startswith("~/") else p
+        if os.path.isabs(p):
+            out.append(os.path.normpath(p))
+    return out
 
 
 def _listed_version(folder, name):
@@ -690,7 +696,8 @@ def _listed_version(folder, name):
             continue
         src, base = e.get("source"), os.path.realpath(folder)
         d = os.path.realpath(os.path.join(folder, src)) if isinstance(src, str) else ""
-        v = plugin_json_version(d) if d.startswith(base + os.sep) else None
+        inside = d == base or d.startswith(base + os.sep)   # "./": the folder itself
+        v = plugin_json_version(d) if inside else None
         v = v if isinstance(v, str) else e.get("version")
         return (v, index.get("name")) if isinstance(v, str) else None
     return None
@@ -701,7 +708,8 @@ def plugin_source_version(marketplace, name):
     the marketplaces Claude Code keeps (~/.claude/plugins/marketplaces/*) first, then
     the folders in code_dirs(); None when none lists it. Matched by plugin name, as
     claude.ai's marketplace name can differ from marketplace.json's; when several
-    marketplaces list it, only the one named marketplace counts."""
+    marketplaces in one place list it, only the one named marketplace counts, and
+    none when none is (code_dirs are not looked at then)."""
     for bases in ([os.path.join(claude_dir(), "plugins", "marketplaces")], code_dirs()):
         found = []
         for base in bases:
@@ -714,10 +722,11 @@ def plugin_source_version(marketplace, name):
                 hit = _listed_version(folder, name) if os.path.isdir(folder) else None
                 if hit:
                     found.append((hit[0], folder, hit[1]))
+        if not found:
+            continue
         exact = [f for f in found if f[2] == marketplace]
         pick = exact[0] if exact else found[0] if len(found) == 1 else None
-        if pick:
-            return pick[0], pick[1]
+        return (pick[0], pick[1]) if pick else None
     return None
 
 
