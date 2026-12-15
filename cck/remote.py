@@ -423,13 +423,13 @@ def tmux_name(name):
 def _move_plan(bridge):
     """restart_plan of a remote-control typed into a shell outside tmux."""
     pid = bridge["pid"]
-    if shutil.which("tmux") is None:
-        return NO_TMUX_TO_MOVE
     # Ctrl-C reaches it the same way only when it is the foreground job of a terminal:
     # not under a supervisor (systemd, a script) that would start it again
     if not _stat_field(pid, 7) or _stat_field(pid, 5) != pid or _stat_field(pid, 8) != pid:
         return "its remote-control does not run in tmux, and was not started from a " \
                "terminal's shell"
+    if shutil.which("tmux") is None:
+        return NO_TMUX_TO_MOVE
     if _state(pid) == "T":
         return "its remote-control is stopped (Ctrl-Z): fg it first"
     argv, cwd = _read_cmdline(pid), _read_cwd(pid)

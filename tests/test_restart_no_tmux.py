@@ -158,7 +158,11 @@ class MovePlanTest(FakeProc):
 
     def test_no_tmux(self):
         with mock.patch.object(remote.shutil, "which", return_value=None):
-            self.assertIn("tmux is not installed", self.plan())
+            self.assertEqual(self.plan(), remote.NO_TMUX_TO_MOVE)
+            # under a supervisor it is not one to restart by hand, tmux or not
+            self.gone(900)
+            self.write_proc(900, 1, ["claude", "remote-control"], tty=0)
+            self.assertNotIn(self.plan(), remote.BY_HAND)
 
     def run_move(self, new_session_out="cck-a-b\t%9\t1234", stops=True):
         calls = []

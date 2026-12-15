@@ -1,8 +1,6 @@
 """Which sessions a restart would change and restarting them: the TUI's A and R and
 cck restart share these."""
 
-import shlex
-
 from . import remote, resolve
 from . import tui as _tui  # text helpers only, looked up at call time
 from .model import DIFF_ADD, DIFF_REMOVE, UNKNOWN
@@ -79,26 +77,12 @@ def manual(s, why):
     return (name(s), cmd) if cmd and cmd == one(cmd) else None
 
 
-CMD_W = 48   # columns of a command line in the TUI: below MIN_W, so never wrapped again
+class Command(str):
+    """A command line the TUI never wraps (a wrapped one pasted runs something else):
+    shown whole when it fits, else TOO_WIDE."""
 
 
-def shell_lines(cmd, width=None):
-    """cmd as is, or split into lines of at most width columns between its words, each
-    but the last ending in " \\" (pasted, the shell joins them again)."""
-    if not width:
-        return [cmd]
-    try:
-        words = [w if w == "&&" else shlex.quote(w) for w in shlex.split(cmd)]
-    except ValueError:
-        return [cmd]
-    lines, cur = [], ""
-    for w in words:
-        if cur and _tui.dwidth(cur + " " + w) > width:
-            lines.append(cur + " \\")
-            cur = w
-        else:
-            cur = (cur + " " + w) if cur else w
-    return lines + [cur]
+TOO_WIDE = "    (wider than the screen: cck restart --dry-run prints it on one line)"
 
 
 def add_manual(found, m):
@@ -110,16 +94,16 @@ def add_manual(found, m):
     found.append(m)
 
 
-def manual_lines(found, width=None):
-    """The how-to-restart-it-yourself lines for (names, command) pairs; width: the TUI's
-    command lines (see shell_lines)."""
+def manual_lines(found):
+    """The how-to-restart-it-yourself lines for (names, command) pairs; the commands
+    as Command lines."""
     if not found:
         return []
     head = MANUAL_HEAD if len(found) == 1 else \
         "To restart them yourself, quit each in its terminal, then run there:"
     out = ["", head]
     for n, cmd in found:
-        out += ["  " + n + ":"] + ["    " + x for x in shell_lines(cmd, width)]
+        out += ["  " + n + ":", Command("    " + cmd)]
     return out
 
 
@@ -167,7 +151,7 @@ def plan_all(sessions, loading=False, wanted=None):
             "manual": manuals, "checking": checking, "need": len(need)}
 
 
-def lines(p, again="pressing A again later", width=None):
+def lines(p, again="pressing A again later"):
     """The question's text for plan_all's p (it has plans), without the keys line."""
     rows = p["rows"]
     n = sum(1 for _, why, _ in rows if why)
@@ -181,7 +165,7 @@ def lines(p, again="pressing A again later", width=None):
     for m in moves:
         out += _tui.wrap(m, 70)
     out += [""] if moves else []
-    out += skipped_lines(p, width)
+    out += skipped_lines(p)
     checking = p["checking"]
     if checking:
         out += _tui.wrap("Still checking: %s (%s includes %s if %s a restart)" % (
@@ -228,13 +212,13 @@ def done_words(pl):
     return pl["names"]
 
 
-def skipped_lines(p, width=None):
+def skipped_lines(p):
     out = []
     if p["busy"]:
         out += _tui.wrap("Skipped, busy: " + ", ".join(p["busy"]), 70)
     if p["cannot"]:
         out += _tui.wrap("Skipped, cannot restart: " + ", ".join(p["cannot"]), 70)
-    out += manual_lines(p.get("manual"), width)
+    out += manual_lines(p.get("manual"))
     return out
 
 

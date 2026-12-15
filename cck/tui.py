@@ -682,6 +682,14 @@ def layer_lines(layers, path_text, inline=False):
     return lines
 
 
+def _overlay_line(ln, width):
+    """An overlay line wrapped to width; a command (restarts.Command) whole, or when it
+    does not fit, the note that says where to get it."""
+    if isinstance(ln, restarts.Command):
+        return [ln] if dwidth(ln) <= width else wrap(restarts.TOO_WIDE, width)
+    return wrap(ln, width)
+
+
 def wrap(text, width):
     """Wrap each line, keeping its leading indent; paths are not split at hyphens."""
     out = []
@@ -3729,8 +3737,8 @@ class App:
                 self.status = "cannot restart %s: %s" % (resolve.session_display(s), group)
                 return
             lines = wrap("cck cannot restart %s: %s." % (m[0], restarts.one(group)), 70)
-            self.overlay = ("restart " + m[0], lines + restarts.manual_lines(
-                [m], restarts.CMD_W) + ["", CLOSE_TEXT])
+            self.overlay = ("restart " + m[0], lines + restarts.manual_lines([m])
+                            + ["", CLOSE_TEXT])
             return
         plan, under = group
         busy = [x for x in under if x.state != "idle"]
@@ -3761,14 +3769,14 @@ class App:
             return
         if not p["plans"] and p["manual"]:
             self.overlay = ("restart sessions", ["Nothing cck can restart.", ""]
-                            + restarts.skipped_lines(p, restarts.CMD_W) + ["", CLOSE_TEXT])
+                            + restarts.skipped_lines(p) + ["", CLOSE_TEXT])
             return
         if not p["plans"]:
             self.status = "nothing restarted: " + "; ".join(
                 (["busy: " + ", ".join(p["busy"])] if p["busy"] else [])
                 + (["cannot restart: " + ", ".join(p["cannot"])] if p["cannot"] else []))
             return
-        lines = restarts.lines(p, width=restarts.CMD_W)
+        lines = restarts.lines(p)
         lines += ([""] if p["busy"] or p["cannot"] or p["checking"] else []) + [
             "y restart   any other key: cancel"]
         self.overlay = ("restart sessions", lines)
@@ -5530,7 +5538,7 @@ class App:
         if self.overlay is not None:
             ow = width - 2
             otitle, lines = self.overlay
-            text = [" " + x for ln in lines for x in wrap(ln, ow - 2)]
+            text = [" " + x for ln in lines for x in _overlay_line(ln, ow - 2)]
             avail = body - 1
             self._page["overlay"] = avail
             self._overlay_max = max(0, len(text) - avail)
