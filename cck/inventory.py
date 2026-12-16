@@ -709,7 +709,7 @@ def _skill_state(leaf, agent=False):
     if leaf.status == resolve.ST_OVERRIDE:
         return "off: skillOverrides", "off", ""
     if leaf.act == "unk":
-        return "on, not compared: no skill listing", "?", ""
+        return "on, not compared: no %s listing" % ("agent" if agent else "skill"), "?", ""
     return ("on, %s" % act if leaf.exp == "yes" else act), act, ""
 
 
@@ -1068,6 +1068,9 @@ def _count_state(items, smode):
     loaded = sum(1 for n in items if _has(n))
     redo = sum(1 for n in items if n.attention and ("restart" in n.state or
                                                     "reload" in n.state))
+    if not loaded and items and all(n.state.startswith("on, not compared: no ")
+                                    for n in items):
+        return "not compared yet"   # a restarted session before its next message
     return "%d loaded" % loaded + (", %d need restart" % redo if redo else "")
 
 

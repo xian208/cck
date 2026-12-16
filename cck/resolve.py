@@ -2129,6 +2129,14 @@ def _agent_rows(detail, ctx):
                      "status": status, "act": act, "exp": exp, "plugin": plugin,
                      "group": group})
 
+    if detail.session.relisting:
+        # That list is the old process's (see _listed_before_start): what this one
+        # loaded is not known until its next message, as for skills.
+        for name in sorted(expected):
+            src, origin, epid = expected[name]
+            row(name, "", src, "agent from %s; %s." % (origin, RELISTING_LONG), "",
+                "unk", "yes", epid, "plugin" if epid else src)
+        return rows
     for name in sorted(types | set(expected)):
         prefix = name.split(":", 1)[0] if ":" in name else None
         st = by_name.get(prefix) if prefix else None

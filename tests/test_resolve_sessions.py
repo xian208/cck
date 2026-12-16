@@ -23,7 +23,7 @@ from helpers import (
     select_item,
 )
 
-from cck import cli, resolve, sources, tui
+from cck import cli, inventory, resolve, sources, tui
 from cck import model as M
 
 
@@ -642,6 +642,23 @@ class AgentDiffTest(Base):
             self.home, F.SID_HOME, 901)])
         self.assertEqual(self.agent_diffs(d), {"my-helper": ("+", M.LAYER_USER_AGENTS),
                                                "mystery": ("?", M.UNKNOWN)})
+
+    def test_restarted_before_listing_agents_not_compared(self):
+        # After A / R the agent list in the transcript is the old process's: an
+        # agent turned on since must not read as "not loaded: reload" (seen: the
+        # header said restart needed while the left pane had no !).
+        F.append_records(self.fx.transcript(self.home, F.SID_HOME), [F.agent_delta(
+            F.BUILTIN_AGENTS + [SP_AGENT, FD_AGENT], [], True, self.home, F.SID_HOME, 901)])
+        self.changed()
+        s = {x.session_id: x for x in resolve.sessions()}[F.SID_HOME]
+        s.started_at_ms = int((sources.last_record_time(s.transcript) + 60) * 1000)
+        d = resolve.session_diff(s)
+        self.assertTrue(s.relisting)
+        agents = [x for x in d.leaves if x.kind == "agent"]
+        self.assertIn("my-helper", [x.title for x in agents])
+        self.assertTrue(all(x.diff == "" and x.act == "unk" for x in agents))
+        for x in agents:
+            self.assertEqual(inventory._skill_state(x, agent=True)[2], "")   # no attention
 
     def test_no_agent_record_no_agent_rows(self):
         s = {x.session_id: x for x in resolve.sessions()}[F.SID_BG]
