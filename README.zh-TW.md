@@ -11,7 +11,7 @@
 
 - **什麼占用了 context**：系統提示、skill、MCP server、agent 和 `CLAUDE.md`
   各用多少 token，可以看專案或單一 session。
-- **session 少了什麼**：啟動之後才改動的 skill 和 MCP server，以及它是不是還在跑舊版 Claude Code。新版已自動下載，重啟 session 就會換，不用先 `claude update`。
+- **session 少了什麼**：啟動之後才改動的 skill 和 MCP server、載入之後才更新的 plugin（顯示它實際在跑的版本，不是已安裝的版本），以及它是不是還在跑舊版 Claude Code。新版已自動下載，重啟 session 就會換，不用先 `claude update`。
 - **哪些可以關掉**：占用 token 但很少用到的 plugin、skill 和 MCP server。
 - **磁碟用量**：Claude Code 的舊版本和舊專案資料。
 
@@ -62,7 +62,7 @@ cck
 | `o` | 開關 plugin、skill 或 MCP server |
 | `U` | 復原上一次用 `o` 做的改動 |
 | `R` | 在 session 上：重啟它；在其他地方：重啟 cck |
-| `A` | 一次重啟所有空閒、標著 `!` 的 session（skill 或 MCP server 有變動，或跑舊版 Claude Code） |
+| `A` | 一次重啟所有空閒、標著 `!` 的 session（skill 或 MCP server 有變動，或跑舊版 plugin、舊版 Claude Code） |
 | `t` | 跳到那個 session 的 tmux 窗格 |
 | `?` | 全部按鍵和說明 |
 | `q` | 離開 |

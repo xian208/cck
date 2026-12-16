@@ -86,7 +86,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(set(ss), {F.SID_HOME, F.SID_BG})
         for x in ss.values():
             self.assertEqual(set(x), {"session", "loaded", "expected", "diffs", "mcp", "bundled",
-                                      "not_compared", "leaves", "plugins", "reloaded_at",
+                                      "not_compared", "leaves", "plugins", "plugin_loads", "reloaded_at",
                                       "invoked",
                                       "agents", "builtin_agents"})
             self.assertIsNone(x["reloaded_at"])        # no /reload-plugins in fixtures
@@ -382,7 +382,9 @@ class CliTreeTest(Base):
         j = next(k for k, ln in enumerate(lines) if ln.startswith("hubstore-deploy"))
         self.assertTrue(lines[j + 1].startswith("  MCP"), lines[j + 1])
         self.assertIn("  Plugins  5/7 loaded  +2", block)
-        self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1", block)
+        # no .in_use marks in the fixture: the loaded version is unknown
+        self.assertIn("    [=] learning-kit unknown (0.2.2 installed)  1/2 loaded  [acct]  +1",
+                      block)
         self.assertIn("  Your skills & commands  1/1 loaded", block)
         self.assertIn("    ~/.claude/skills  1/1 loaded  [skls]", block)
 

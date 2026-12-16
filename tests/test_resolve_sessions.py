@@ -517,7 +517,8 @@ class TreeTest(Base):
         # cck sessions: NEEDS ATTENTION, then the groups with their counts
         _, text = run(["sessions"])
         self.assertIn("  NEEDS ATTENTION (4)\n", text)
-        self.assertIn("    [=] learning-kit 0.2.2  1/2 loaded  [acct]  +1\n", text)
+        self.assertIn("    [=] learning-kit unknown (0.2.2 installed)  1/2 loaded  [acct]  +1\n",
+                      text)
         self.assertIn("  Source not found  1/1 loaded  n/c1\n", text)
 
     def test_no_attention_group_without_differences(self):

@@ -2004,6 +2004,131 @@ def _install_time(p):
     return min(times) if times else None
 
 
+def _copy_time(p):
+    """When plugin p's installed copy was written (_install_time, else the mtime of its
+    .claude-plugin/plugin.json), or None."""
+    t = _install_time(p)
+    if t is None and p.install_path:
+        try:
+            t = os.stat(os.path.join(p.install_path, ".claude-plugin", "plugin.json")).st_mtime
+        except (OSError, ValueError):
+            pass
+    return t
+
+
+def _copy_version(path, synced):
+    """The version of plugin copy path: a marketplace copy's folder is named by it (as
+    installed_plugins.json has it), a synced copy's plugin.json says it."""
+    if not synced:
+        return os.path.basename(path)
+    v = sources.plugin_json_version(path)
+    return v if isinstance(v, str) else UNKNOWN
+
+
+def _same_plugin(copy, inst, synced):
+    """Is folder copy another copy of the plugin installed in folder inst: a version
+    folder next to it, or for a synced plugin NAME, NAME~g2, ... next to it."""
+    if os.path.dirname(copy) != os.path.dirname(inst):
+        return False
+    gen = re.compile(r"~g\d+$")
+    return not synced or gen.sub("", os.path.basename(copy)) == \
+        gen.sub("", os.path.basename(inst))
+
+
+def _proc_start(session):
+    """The session process's start as its plugin marks have it (its session file
+    says it as they do; else /proc), or None."""
+    ps = session.proc_start
+    if isinstance(ps, str) and ps.isdigit():
+        return ps
+    live = remote._stat_field(session.pid, 22) if sources._is_int(session.pid) else None
+    return str(live) if live is not None else None
+
+
+def plugin_loads(session, states):
+    """{plugin id: {"loaded": version or UNKNOWN, "installed": version, "stale": a
+    restart loads another copy}} of the plugins on here. The loaded copy is the one
+    with the process's newest mark (sources.plugin_marks); a /reload-plugins after
+    that mark loaded the copy installed then (the installed one when it was already
+    on disk, else an older one of unknown version). No mark: UNKNOWN, not stale."""
+    marks = {os.path.realpath(k): t for k, t in
+             sources.plugin_marks(session.pid, _proc_start(session)).items()}
+    at = sources.iso_time(session.reloaded_at) if session.reloaded_at else None
+    reload = at.timestamp() if at is not None else None
+    out = {}
+    for st in states:
+        p = st.plugin
+        if st.effective is not True or not p.install_path or p.shadowed_by:
+            continue
+        inst = os.path.realpath(p.install_path.rstrip(os.sep))
+        installed = p.version if isinstance(p.version, str) else \
+            _copy_version(inst, p.synced)
+        mine = [(t, c) for c, t in marks.items() if _same_plugin(c, inst, p.synced)]
+        if not mine:
+            out[p.id] = {"loaded": UNKNOWN, "installed": installed, "stale": False}
+            continue
+        t, copy = max(mine)
+        if copy == inst:
+            loaded, stale = installed, False
+        elif reload is not None and reload > t:
+            born = _copy_time(p)
+            stale = born is None or born > reload
+            loaded = UNKNOWN if stale else installed
+        else:
+            loaded, stale = _copy_version(copy, p.synced), True
+        out[p.id] = {"loaded": loaded, "installed": installed, "stale": stale}
+    return out
+
+
+def short_version(v):
+    """A commit-hash version cut to 7 characters, 'unknown' for UNKNOWN."""
+    if not isinstance(v, str):
+        return "unknown"
+    return v[:7] if re.fullmatch(r"[0-9a-f]{12,40}", v) else v
+
+
+def loaded_version_text(load):
+    """'1.23.0', '1.20.1 (1.23.0 installed)' or 'unknown (1.23.0 installed)' of a
+    plugin_loads entry: the version the session runs, never the installed one in its
+    place."""
+    a, b = short_version(load["loaded"]), short_version(load["installed"])
+    return a if a == b and not load["stale"] else "%s (%s installed)" % (a, b)
+
+
+def plugin_update_text(name, load):
+    """'lean-dev-flow 1.20.1 → 1.23.0' for a stale plugin_loads entry."""
+    a, b = short_version(load["loaded"]), short_version(load["installed"])
+    return "%s %s → %s%s" % (name, a, b, " (new copy)" if a == b else "")
+
+
+PLUGIN_OLD_TEXT = ("Plugins: it runs an older copy than is installed (%s); a restart "
+                   "loads the installed one.")
+PLUGIN_UNKNOWN_TEXT = ("Plugin versions it loaded: unknown for %s (Claude Code left no mark "
+                       "of this process in their folders; it writes them when it loads "
+                       "plugins), so they are not counted for a restart.")
+
+
+def plugin_loads_lines(detail, unknown=True):
+    """What the e page (and, without the unknown line, cck sessions) says of the plugin
+    copies a session runs."""
+    names = {pid: _split_id(pid)[0] for pid in detail.plugin_loads}
+    out = []
+    old = detail.session.plugin_restart
+    if old:
+        out.append(PLUGIN_OLD_TEXT % ", ".join(old))
+    unk = sorted(names[pid] for pid, x in detail.plugin_loads.items()
+                 if x["loaded"] is UNKNOWN and not x["stale"])
+    if unk and unknown:
+        out.append(PLUGIN_UNKNOWN_TEXT % ", ".join(unk))
+    return out
+
+
+def _plugin_restart(detail, states):
+    names = {st.plugin.id: st.plugin.name for st in states}
+    return [plugin_update_text(names[pid], x) for pid, x in sorted(
+        detail.plugin_loads.items(), key=lambda kv: names[kv[0]]) if x["stale"]]
+
+
 def _deferred_plugins(detail, ctx):
     """{plugin id: reason} for built-in and synced plugins none of whose
     skills the session listed: its kind or version may not load them."""
@@ -2078,6 +2203,9 @@ def _finish(detail, ctx):
         s.pending, s.pending_agents = UNKNOWN, None
     detail.reloaded_at = s.reloaded_at = _reloaded_at(s)
     s.mcp_restart = _mcp_restart(s)
+    states = ctx[1] if ctx else []
+    detail.plugin_loads = plugin_loads(s, states)
+    s.plugin_restart = _plugin_restart(detail, states)
     inv = sources.invoked_skills(s.transcript) if s.transcript else UNKNOWN
     detail.invoked = sorted(inv) if inv is not UNKNOWN else UNKNOWN
     detail.leaves = session_tree(detail, ctx, agents)

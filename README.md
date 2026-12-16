@@ -13,7 +13,8 @@ skills and MCP servers on or off from the same screen.
 - **What takes up context**: system prompt, skills, MCP servers, agents and
   `CLAUDE.md`, in tokens, for a project or a session.
 - **What a session is missing**: skills and MCP servers you changed after it
-  started, and whether it runs an older Claude Code. Auto-update has already
+  started, plugins updated since it loaded them (the version it runs, not the
+  installed one), and whether it runs an older Claude Code. Auto-update has already
   downloaded the newer one; a restart switches to it, no `claude update` needed.
 - **What you could turn off**: plugins, skills and MCP servers that cost tokens
   but are rarely used.
@@ -67,7 +68,7 @@ user settings. That is only information.
 | `o` | turn a plugin, skill or MCP server on or off |
 | `U` | undo the last change made with `o` |
 | `R` | on a session: restart it; elsewhere: restart cck |
-| `A` | restart every idle session marked `!` (changed skills or MCP servers, or an older Claude Code) |
+| `A` | restart every idle session marked `!` (changed skills or MCP servers, an older plugin or Claude Code) |
 | `t` | go to the session's tmux pane |
 | `?` | all keys and details |
 | `q` | quit |

@@ -234,7 +234,8 @@ def build(dir, ctx, session=None, *, states=None, expected=None, detail=None,
         _conversation(conv, inv) if live else None) if g is not None]
     # Plugins span Skills, Agents and MCP servers: no group of their own
     # (TOOLS -> Switches lists them).
-    inv.plugins = _plugins(states, c, smode, _session_plugins(detail) if smode else {})
+    inv.plugins = _plugins(states, c, smode, _session_plugins(detail) if smode else {},
+                           detail.plugin_loads if smode else {})
     _add_up(inv, groups, live)
     _when_used_notes(groups)
     extra = [_version_node(session)] if live else []
@@ -1231,8 +1232,9 @@ def _hooks(rows, smode, system, hook_runs=None):
 
 # ---------------------------------------------------------------- plugins
 
-def _plugins(states, c, smode, plugin_nodes):
-    """One Node per plugin: its setting and what it loads at the start."""
+def _plugins(states, c, smode, plugin_nodes, loads=None):
+    """One Node per plugin: its setting and what it loads at the start; in a session,
+    the version it runs (loads: resolve.plugin_loads)."""
     kids = []
     for st in states:
         p = st.plugin
@@ -1252,6 +1254,9 @@ def _plugins(states, c, smode, plugin_nodes):
         count = getattr(st.usage, "count", None)
         used = ("never used" if count == 0 else "used %s" % _plural(count, "time")) \
             if sources._int(count) is not None else ""
+        load = (loads or {}).get(p.id)
+        if load is not None:
+            ver = resolve.loaded_version_text(load)
         n.note = ", ".join(x for x in ("set in " + layer if layer else "",
                                        "version " + ver if ver else "", used) if x)
         if st.mark == model.MARK_MISSING:
@@ -1284,6 +1289,10 @@ def _plugins(states, c, smode, plugin_nodes):
             n.state, n.state_short = "%s, not loaded: restart" % words, "restart"
         elif st.effective is False and loaded:
             n.state, n.state_short = "%s, still loaded: restart" % words, "restart"
+        if smode and load is not None and load["stale"]:
+            n.state, n.state_short = "%s, old copy: restart" % words, "restart"
+            n.attention = "runs %s: a restart loads the installed copy" % \
+                resolve.plugin_update_text(p.name, load)
         kids.append(n)
     return sort_nodes(kids)
 
@@ -1369,6 +1378,8 @@ def _why_word(n):
         return True, "not loaded", "adds"
     if "still loaded" in st:
         return True, "turned off but still loaded", "drops"
+    if "old copy" in st:
+        return True, "on an old copy", "updates"
     if "failed" in st:
         return False, "failed to start", ""
     if "not installed" in st:
@@ -1382,7 +1393,7 @@ def attention_text(items, short=0):
     for n in items:
         groups.setdefault(_why_word(n) + (n.kind,), []).append(n)
     redo, check, nchk = [], [], 0
-    rank = {"old": 0, "adds": 1, "drops": 2}
+    rank = {"old": 0, "adds": 1, "drops": 2, "updates": 3}
     for (restart, why, verb, kind), ns in sorted(
             groups.items(), key=lambda kv: (rank.get(kv[0][2], 3), kv[0][3])):
         one, many = HEAD_KIND.get(kind, ("item", "items"))

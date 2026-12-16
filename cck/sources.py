@@ -4,6 +4,7 @@ Read-only except cache_dir(); every failure becomes UNKNOWN, not an exception.
 """
 
 import datetime
+import glob
 import hashlib
 import json
 import mmap
@@ -1804,20 +1805,43 @@ _RELOAD_TAG = "<command-name>/reload-plugins</command-name>"
 _RELOAD_TAG_BYTES = _RELOAD_TAG.encode()
 
 
+_RELOAD_RUN_BYTES = b'"reload-plugins"'
+_RELOADED = "Reloaded:"   # the start of its output when it ran
+
+
+def _reload_refused(rec):
+    """Is rec the output record of a /reload-plugins that did not run (over a remote
+    connection it says it "isn't available")?"""
+    run = rec.get("commandRun")
+    if rec.get("type") != "system" or not isinstance(run, dict) \
+            or run.get("command") != "reload-plugins":
+        return False
+    out = rec.get("content")
+    return isinstance(out, str) and _RELOADED not in out
+
+
 def _scan_reload(path):
     # A local command is a user record whose content is a string starting
     # with its tag; a typed prompt has a list of blocks, so it never matches.
-    when = None
+    # Its output follows as a system record; one that did not reload drops it
+    # (a reload with no output record still counts, as before such records).
+    when = before = None
     with _open_transcript(path) as f:
         for line in f:
-            rec = _loads(line) if _RELOAD_TAG_BYTES in line else None
-            if not rec or rec.get("type") != "user" or rec.get("isSidechain") is True:
+            rec = _loads(line) if _RELOAD_TAG_BYTES in line or _RELOAD_RUN_BYTES in line \
+                else None
+            if not rec or rec.get("isSidechain") is True:
+                continue
+            if _reload_refused(rec):
+                when = before
+                continue
+            if rec.get("type") != "user":
                 continue
             msg, ts = rec.get("message"), rec.get("timestamp")
             content = msg.get("content") if isinstance(msg, dict) else None
             if isinstance(content, str) and content.lstrip().startswith(_RELOAD_TAG) \
                     and _iso_seconds(ts) is not None:
-                when = ts
+                before, when = when, ts
     return when
 
 
@@ -2785,6 +2809,30 @@ def live_pids_in(in_use_dir):
             continue
         live.add(int(n))
     return live
+
+
+def plugin_marks(pid, proc_start):
+    """{plugin copy folder: mtime of its .in_use/<pid> mark} for process pid that
+    started at proc_start (field 22 of /proc/<pid>/stat, as text). Claude Code
+    writes such a mark in every copy a process loads, each time it loads its plugins
+    (at the start, and again after a background update), so a copy's newest mark
+    tells which copy the process runs now; a mark of another process with the same
+    pid has another procStart. {} when there is none or it cannot be read (an
+    internal format: anything unexpected counts as no mark)."""
+    if not _is_int(pid) or not isinstance(proc_start, str) or not proc_start:
+        return {}
+    top = glob.escape(os.path.join(claude_dir(), "plugins"))
+    out = {}
+    for pat in (("cache", "*", "*", "*"), ("synced", "*", "*")):
+        for mark in glob.glob(os.path.join(top, *pat, ".in_use", str(pid))):
+            data = read_json(mark)
+            if not isinstance(data, dict) or str(data.get("procStart")) != proc_start:
+                continue
+            try:
+                out[os.path.dirname(os.path.dirname(mark))] = os.stat(mark).st_mtime
+            except OSError:
+                pass
+    return out
 
 
 # ---------------------------------------------------------------- versions

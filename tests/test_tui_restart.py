@@ -202,6 +202,25 @@ class RestartAllTest(Base):
             self.app.handle_key("y")
         self.assertEqual([x[0][0]["pid"] for x in run.call_args_list], [1000 + a.pid])
 
+    def test_old_plugin_copy_alone(self):
+        a = self.ss[0]
+        for s in self.ss:
+            s.plugin_restart = []
+        self.assertFalse(tui.session_attention(a))
+        a.plugin_restart = ["lean-dev-flow 1.20.1 → 1.23.0"]
+        self.assertTrue(tui.session_attention(a))
+        panel = " ".join(t for t, _ in tui.session_panel(a, None, self.home, 200))
+        self.assertIn("restart loads the installed plugin: lean-dev-flow 1.20.1 → 1.23.0",
+                      panel)
+        self.press_A()
+        text = "\n".join(self.app.overlay[1])
+        self.assertRegex(text, re.escape(resolve.session_display(a))
+                         + r" +lean-dev-flow 1\.20\.1 → 1\.23\.0\n")
+        self.app.overlay = None
+        self.app.details = None   # loading: an old value is not a reason yet
+        self.press_A()
+        self.assertIn("still checking", self.app.status)
+
     def test_while_loading_only_the_version_counts(self):
         self.ss[0].pending = dict(NONE, **{"+": 2})
         self.app.details = None

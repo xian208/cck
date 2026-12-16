@@ -1518,7 +1518,8 @@ def session_attention(s):
     """True when a session needs something done."""
     p = s.pending
     return bool(isinstance(p, dict) and (p.get(DIFF_ADD) or p.get(DIFF_REMOVE))
-                or resolve.version_behind(s.version) or getattr(s, "mcp_restart", None))
+                or resolve.version_behind(s.version) or getattr(s, "mcp_restart", None)
+                or getattr(s, "plugin_restart", None))
 
 
 def _with_stale_diffs(sessions, details):
@@ -1532,7 +1533,8 @@ def _with_stale_diffs(sessions, details):
         if s.pending is UNKNOWN and o is not None and o is not s:
             s = dataclasses.replace(s, pending=o.pending, pending_agents=o.pending_agents,
                                     reloaded_at=o.reloaded_at, relisting=o.relisting,
-                                    mcp_restart=o.mcp_restart)
+                                    mcp_restart=o.mcp_restart,
+                                    plugin_restart=o.plugin_restart)
         out.append(s)
     return out
 
@@ -1543,6 +1545,8 @@ def session_facts(s, home, loading=False):
     out = ["restart diff checking…"] if loading else [RELISTING_SHORT] \
         if s.relisting and words == ["pending unknown"] else ["restart diff unknown"] \
         if words == ["pending unknown"] else [w for w in words if w.startswith("restart ")]
+    if not loading:
+        out += ["plugin " + x for x in getattr(s, "plugin_restart", None) or []]
     cur = resolve.version_behind(s.version)
     if cur:
         out.append("Claude Code " + resolve.version_update(s.version))
@@ -1592,6 +1596,12 @@ def session_panel(s, detail, home, width, loading=False, remote_sess=None):
         todo.append(([] if todo else ["restart drops %s turned off here (%s)" % (
             n, ", ".join(mcp))]) + ["restart drops %s turned off here" % n,
                                      "drops %s" % n])
+    plug = list(getattr(s, "plugin_restart", None) or []) if not loading else []
+    if plug:
+        todo.append(([] if todo else ["restart loads the installed plugin: " +
+                                      ", ".join(plug)])
+                    + ["plugin " + ", ".join(plug) if len(plug) == 1 else
+                       "plugins " + ", ".join(plug), _plural(len(plug), "plugin") + " old"])
     if cur:
         up = resolve.version_update(s.version)
         todo.append(([] if todo else ["Claude Code %s: downloaded, restart to switch" % up])
@@ -3750,8 +3760,10 @@ class App:
         lines = ["Restart %s?" % names, ""]
         lines += restarts.how_lines(plan)
         ups = sorted({u for u in (resolve.version_update(x.version) for x in under) if u})
-        if ups:
-            lines += [""] + ["Claude Code " + u for u in ups]
+        plugs = sorted({u for x in under for u in getattr(x, "plugin_restart", None) or []})
+        if plugs or ups:
+            lines += [""] + ["plugin " + clean(u) for u in plugs] + \
+                ["Claude Code " + u for u in ups]
         lines += ["", "y restart   any other key: cancel"]
         self.overlay = ("restart " + names, lines)
         self.session_restart_plan = [self._restart_entry(plan, under)]
@@ -5316,6 +5328,8 @@ class App:
         nc = not_compared_text(detail, s.version)
         if nc:
             lines.append(nc[:1].upper() + nc[1:])
+        if self.details is not None and detail is not None:
+            lines += [clean(x) for x in resolve.plugin_loads_lines(detail)]
         lines += ["", mcp_text(detail) if self.details is not None else "MCP: loading…",
                   "Tmux: %s (t shows more)." % (unk(s.tmux, False) or s.tmux), "",
                   "Select a row in the right pane; e there explains it.", "", CLOSE_TEXT]

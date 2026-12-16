@@ -136,6 +136,7 @@ loaded_agents(transcript_path) -> (set[str] | UNKNOWN, set[str])
 recorded_cwd(transcript_dir) -> str | None
 dir_size(path, limit_s=DIR_SIZE_LIMIT) -> int | UNKNOWN   # never a partial sum
 live_pids_in(in_use_dir) -> set[int] | UNKNOWN
+plugin_marks(pid, proc_start) -> dict[str, float]   # copy dir -> its .in_use/<pid> mtime
 dir_transcripts(transcript_dir) -> list[str]
 dir_transcript_stats(transcript_dir) -> list[(path, size, mtime_ns)]
 latest_transcript(cwd) -> str | None
@@ -163,6 +164,9 @@ session_tree(detail, ctx=None, agents=None) -> list[TreeNode]   # flat, with own
 leaf_group(leaf) -> str; bundled_title(detail) -> str
 count_text(leaves) -> str
 session_plugins(leaves, states) -> dict[str, dict]   # the plugins owning leaves
+plugin_loads(session, states) -> dict[str, dict]   # {loaded, installed, stale} per plugin
+short_version(v); loaded_version_text(load); plugin_update_text(name, load) -> str
+plugin_loads_lines(detail, unknown=True) -> list[str]
 skill_description(listed=None, frontmatter=None, plugin=None, bundled=None) -> str
 sessions() -> list[Session] | UNKNOWN; session_diff(session) -> SessionDetail
 explain(name, dir) -> Explanation      # plugin, skill or "anthropic-skills" group
@@ -519,6 +523,8 @@ class Session:
     pending_agents: Any = None     # the agents among pending
     reloaded_at: Optional[str] = None  # last /reload-plugins after the full listing
     mcp_restart: list = field(default_factory=list)   # MCP servers off here but loaded
+    plugin_restart: list = field(default_factory=list)  # "name 1.2.0 → 1.3.0": a restart
+                                   # loads the installed copy (resolve.plugin_loads)
     relisting: bool = False        # restarted after its last skill list: the new one comes
                                    # with its next message (pending is UNKNOWN until then)
     label: Optional[str] = None    # unique display name (resolve.label_sessions)
@@ -536,6 +542,7 @@ class SessionDetail:
     not_compared: list = field(default_factory=list)
     leaves: list = field(default_factory=list)    # session_tree
     plugins: dict = field(default_factory=dict)   # session_plugins
+    plugin_loads: dict = field(default_factory=dict)   # resolve.plugin_loads
     reloaded_at: Optional[str] = None
     invoked: Any = UNKNOWN
     agents: Any = UNKNOWN

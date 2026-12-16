@@ -347,7 +347,7 @@ class FakeSources:
                     "version_older", "transcript_project_dir", "versions_dir",
                     "scoped_installs", "last_plugin_reload", "invoked_skills", "transcript_titles",
                     "plugin_agents", "loaded_agents", "user_agents", "project_agents",
-                    "iso_time", "_is_int", "_int"):
+                    "iso_time", "_is_int", "_int", "plugin_marks"):
             return getattr(sources, name)
         raise AttributeError(name)
 

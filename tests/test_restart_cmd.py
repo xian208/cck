@@ -151,6 +151,29 @@ class RestartCmdTest(Base):
                                      {"name": "s3", "reasons": "", "with": "s1"},
                                      {"name": "s2", "reasons": "adds 2 skills"}])
 
+    def test_old_plugin_copy_alone_restarts(self):
+        # only a plugin is old: no skill diff (even an unknown one), same Claude Code
+        self.ss[2].plugin_restart = ["lean-dev-flow 1.20.1 → 1.23.0"]
+        self.ss[2].pending = UNKNOWN
+        d = json.loads(self.cmd("--dry-run", "--json")[1])
+        self.assertIn({"name": "s3", "reasons": "lean-dev-flow 1.20.1 → 1.23.0"}, d["rows"])
+        code, out, _ = self.cmd("--dry-run")
+        self.assertRegex(out, r"\n  s3  lean-dev-flow 1\.20\.1 → 1\.23\.0\n")
+        code, out, _ = self.cmd("--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.restarted(), [901, 902, 903])
+
+    def test_busy_sibling_skips_the_whole_remote_control(self):
+        # s1 needs a restart; s3 (busy) runs under the same remote-control, whose
+        # restart would restart s3 too: neither is restarted
+        self.bridge = {901: 700, 903: 700}
+        self.ss[2].state = "busy"
+        code, out, _ = self.cmd("--yes")
+        self.assertEqual(code, 0)
+        self.assertIn("Skipped, busy: s3 (busy)", out)
+        self.assertEqual(self.restarted(), [902])
+        self.assertNotIn("restarted s1", out)
+
     def test_gone_at_restart_time(self):
         self.now = [session(2, pending=dict(NONE, **{"+": 2})), session(3)]
         code, out, _ = self.cmd("--yes")

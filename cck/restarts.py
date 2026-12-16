@@ -26,7 +26,8 @@ def _state(s):
 
 
 def reasons(s, loading=False):
-    """Why session s needs a restart ('adds 2 skills', '2.1.346 → 2.1.347'): [] when
+    """Why session s needs a restart ('adds 2 skills', 'lean-dev-flow 1.20.1 → 1.23.0',
+    '2.1.346 → 2.1.347'): [] when
     it does not, None while its skill diff is still being made (loading: the
     details are not ready yet, as the ! marks)."""
     p = UNKNOWN if loading else s.pending
@@ -38,6 +39,7 @@ def reasons(s, loading=False):
     mcp = (getattr(s, "mcp_restart", None) or []) if isinstance(p, dict) else []
     if mcp:
         out.append("drops " + _plural(len(mcp), "MCP server"))
+    out += [] if loading else (getattr(s, "plugin_restart", None) or [])
     up = resolve.version_update(s.version)
     if up:
         out.append(up)

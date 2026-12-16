@@ -167,6 +167,8 @@ def cmd_sessions(args, out):
         note = tui.reload_note(s)
         if note:
             out.write("  %s\n" % (tui.RELOAD_NOTE_TEXT % note))
+        for line in resolve.plugin_loads_lines(d, unknown=False):
+            out.write("  %s\n" % line)
         if s.relisting:   # the tree would say "0/n loaded"
             out.write("  %s; Claude Code records it only then.\n" % tui.RELISTING_LONG)
             continue
@@ -224,7 +226,10 @@ def _owner_line(leaves, detail, home):
         info = detail.plugins.get(x.plugin) or {}
         title = "%s %s" % (tui.fmt_mark(info["mark"]) if info.get("mark") is not None
                            else "", info.get("name", x.owner_title))
-        if info.get("version") is not None:
+        load = detail.plugin_loads.get(x.plugin)
+        if load is not None:
+            title += " " + resolve.loaded_version_text(load)
+        elif info.get("version") is not None:
             title += " " + tui.fmt_version(info["version"])
         return _count_line(title.strip(), leaves, info.get("src"))
     return _count_line(_short(x.owner_title, home), leaves, x.owner[len("dir:"):])
