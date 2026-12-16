@@ -357,10 +357,14 @@ def _add_up(inv, groups, session):
         if isinstance(inv.used, int) and counted:
             conv.tokens = max(0, inv.used - rest)
             conv.estimate = any(g.estimate for g in counted)
-            conv.note = ""
+            conv.note = "the rest: %s minus %s in the other groups" % (_k(inv.used),
+                                                                      _k(rest))
             share = ("Tokens: the rest of the context now (%s) after the other groups (%s), "
-                     "so the groups add up to the total on line 2." % (
-                         _fmt(inv.used), _fmt(rest)))
+                     "so the groups add up to the total on line 2. It is not measured on "
+                     "its own: the other groups are a new session's numbers, so what this "
+                     "session added since its start (tools it looked up, a remote-control's "
+                     "own prompt) is counted here, and Claude Code's /context in the "
+                     "session shows a smaller Messages." % (_fmt(inv.used), _fmt(rest)))
         else:
             conv.tokens = None
             conv.note = "start size not measured"

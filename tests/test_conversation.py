@@ -266,6 +266,8 @@ class NodesTest(ConvBase):
             self.assertEqual(g.tokens, max(0, 10602 - others))
             self.assertEqual(g.tokens + others, inv.used)
             self.assertIn("add up", g.detail)
+            self.assertEqual(g.note, "the rest: %s minus %s in the other groups"
+                             % (I._k(inv.used), I._k(others)))
         # its parts are not more than it: Context over time has no total
         self.assertIsNone(g.children[0].tokens)
         self.assertIn("Subagents", g.detail)
