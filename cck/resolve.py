@@ -2103,9 +2103,9 @@ def plugin_update_text(name, load):
 
 PLUGIN_OLD_TEXT = ("Plugins: it runs an older copy than is installed (%s); a restart "
                    "loads the installed one.")
-PLUGIN_UNKNOWN_TEXT = ("Plugin versions it loaded: unknown for %s (Claude Code left no mark "
-                       "of this process in their folders; it writes them when it loads "
-                       "plugins), so they are not counted for a restart.")
+PLUGIN_UNKNOWN_TEXT = ("Plugin versions it loaded: unknown for %s (no mark of this process "
+                       "in their plugin cache folders), so they are not counted for a "
+                       "restart.")
 
 
 def plugin_loads_lines(detail, unknown=True):

@@ -73,6 +73,14 @@ class PluginLoadsTest(Base):
         self.assertIn("1 plugin on an old copy", inv.headline)
         self.assertIn(resolve.PLUGIN_OLD_TEXT % "superpowers 7.0.1 → 7.0.2", text)
 
+    def test_untrusted_version_cleaned_in_cck_sessions(self):
+        evil = os.path.join(self.cache, "7\x1b[2J.0")
+        os.makedirs(evil)
+        self.mark(evil, 2000)
+        _, text = run(["sessions"])
+        self.assertNotIn("\x1b", text)
+        self.assertIn("superpowers 7", text)
+
     def test_installed_copy_newest_is_not_a_reason(self):
         self.old_copy(1000)
         self.mark(self.new, 2000)            # a later load (background update) took 7.0.2
