@@ -714,7 +714,7 @@ class TuiTest(RemoteBase):
         app = self.app()
         self.select(app, "claude-code-remote")
         text = app.detail_text(110)
-        self.assertIn("! 2 tools not pre-approved: deny them to save 9k tokens (p)", text)
+        self.assertIn("! denying 2 tools not pre-approved could save 9k (p)", text)
         self.assertIn("p profile", app.keys_text(150))
 
     def test_p_then_y_writes_settings(self):

@@ -155,10 +155,11 @@ def manual(s, why):
 
 class Command(str):
     """A command line the TUI never wraps (a wrapped one pasted runs something else):
-    shown whole when it fits, else TOO_WIDE."""
+    shown whole when it fits, else TOO_WIDE with where."""
+    where = "cck restart --dry-run"   # the cck command that prints it too
 
 
-TOO_WIDE = "    (wider than the screen: cck restart --dry-run prints it on one line)"
+TOO_WIDE = "    (wider than the screen: %s prints it on one line)"
 
 
 def add_manual(found, m):

@@ -1353,15 +1353,21 @@ def _remote_headline(inv):
     entry = rem.get("entry")
     if not isinstance(entry, dict) or "why" in entry or not entry.get("tools"):
         return None
-    un = remote.unapproved(entry, (rem.get("session") or {}).get("allowed"))
-    total = remote.remote_total(entry)
-    if un:
-        save = _k(sum(un.values()))
-        return ("%s from remote-control; %d tools not pre-approved could save %s (p)" % (
-            _k(total), len(un), save), True,
-            ["%d not pre-approved: p saves %s" % (len(un), save), "p saves %s" % save])
-    return ("%s tokens from remote-control; every tool is pre-approved" % _k(total), False,
-            ["%s from remote-control" % _k(total)])
+    allowed = (rem.get("session") or {}).get("allowed")
+    forms = remote_forms(entry, allowed)
+    return forms[0], bool(remote.deniable(entry, allowed)), forms[1:]
+
+
+def remote_forms(entry, allowed):
+    """What remote-control costs and what p saves of it, longest form first."""
+    total = _k(remote.remote_total(entry))
+    deny = remote.deniable(entry, allowed)
+    if deny:
+        forms = resolve.deny_forms(deny)
+        return ["%s from remote-control; %s" % (total, forms[0])] + forms[1:]
+    why = "nothing to deny" if remote.kept(entry, allowed) else "every tool is pre-approved"
+    return ["%s tokens from remote-control; %s" % (total, why),
+            "%s from remote-control" % total]
 
 
 HEAD_KIND = {"skill": ("skill", "skills"), "agent": ("agent", "agents"),

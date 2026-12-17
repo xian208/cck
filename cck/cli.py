@@ -171,6 +171,9 @@ def cmd_sessions(args, out):
             out.write("  %s\n" % (tui.RELOAD_NOTE_TEXT % note))
         for line in resolve.plugin_loads_lines(d, unknown=False):
             out.write("  %s\n" % line)
+        for text, cmd in resolve.remote_off_lines(s.pid, s.cwd):
+            out.write("  ! %s\n" % tui.clean(text) + ("    %s\n" % tui.clean(cmd)
+                                                      if cmd else ""))
         if s.relisting:   # the tree would say "0/n loaded"
             out.write("  %s; Claude Code records it only then.\n" % tui.RELISTING_LONG)
             continue
@@ -812,15 +815,21 @@ def cmd_remote(args, out):
                                                x.state)).rstrip() + "\n")
             if r.state == "not measured" and r.item == remote.REMOTE_SERVER:
                 out.write(_wrapped(r.detail, "      ", w) + "\n")
-        un = remote.unapproved(entry, sess["allowed"]) if "why" not in entry else {}
-        if un:
+        # what cck profile suggest reads: the folder's last measurement
+        last = (remote.history(sess["cwd"]) or [entry])[-1] if "why" not in entry else {}
+        deny = remote.deniable(last)
+        if deny:
             # The folder comes from /proc: quoted for the shell, then
             # control characters removed for the terminal.
-            out.write("\n" + tui.clean("  Suggestion: deny the %d tools not pre-approved to save "
-                                "%s tokens at the start: cck profile suggest --dir %s --save "
-                                "%s" % (len(un), resolve.fmt_k(sum(un.values())),
-                                        shlex.quote(sess["cwd"] or "."),
-                                        profiles.SUGGESTED)) + "\n")
+            out.write("\n" + tui.clean("  Suggestion: deny %d of the tools not pre-approved to "
+                                "save %s tokens at the start: cck profile suggest --dir %s "
+                                "--save %s" % (len(deny), resolve.fmt_k(sum(deny.values())),
+                                               shlex.quote(sess["cwd"] or "."),
+                                               profiles.SUGGESTED)) + "\n")
+            _write_loss(out, remote.loss_lines(deny, remote.WITH_DENY), "  ")
+        if remote.kept(last):
+            out.write(_wrapped(resolve.kept_text(last) if deny else
+                               resolve.nothing_to_deny_text(last), "  ", w) + "\n")
         out.write("\n")
     if ended:
         out.write("%s under ~/.claude/bridge-spawn: not "
@@ -832,6 +841,13 @@ def cmd_remote(args, out):
         out.write("\n".join(("  - " if i == 0 else "    ") + line
                             for i, line in enumerate(tui.wrap(x, w - 4))) + "\n")
     return 0
+
+
+def _write_loss(out, lines, indent=""):
+    """What a deny takes away (remote.loss_lines), set apart; nothing without lines."""
+    if lines:
+        out.write("\n".join(indent + x for x in tui.set_apart(
+            lines, _width() - len(indent))) + "\n")
 
 
 def cmd_profile(args, out):
@@ -876,8 +892,13 @@ def _profile(args, out):
                 return 1
             prof = profiles.suggest(hist[-1])
             if not prof:
-                out.write("Every claude-code-remote tool is pre-approved: nothing to deny.\n")
+                out.write(_wrapped(resolve.nothing_to_deny_text(hist[-1])) + "\n")
                 return 0
+            # stderr: without --save the JSON alone can go to a file
+            err = CleanWriter(sys.stderr)
+            _write_loss(err, remote.rule_loss_lines(prof["permissions"]["deny"]))
+            if remote.kept(hist[-1]):
+                err.write(_wrapped(resolve.kept_text(hist[-1])) + "\n")
         out.write(json.dumps(prof, indent=2) + "\n")
         if args.save:
             path, backup = profiles.save(args.save, prof)
@@ -897,6 +918,7 @@ def _profile(args, out):
     out.write("Merge profile %s into %s:\n" % (args.name, pl["path"]))
     out.write("".join("  %s\n" % x for x in pl["lines"]))
     out.write("Other keys stay as they are; a backup goes to ~/.cache/cck/backup/.\n")
+    _write_loss(out, remote.rule_loss_lines(pl["deny"]))
     out.write("Type y and enter to write it (anything else: cancel): ")
     out.flush()
     if sys.stdin.readline().strip() != "y":

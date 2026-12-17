@@ -1255,6 +1255,61 @@ def _remote_tool(t, **kw):
                     kind="MCP tool", **kw)
 
 
+def _without(t):
+    """" Without it, a session ..." of a claude-code-remote tool, or ""."""
+    return " Without it, a session %s." % remote.LOSES[t][1] if t in remote.LOSES else ""
+
+
+def deny_forms(deny):
+    """What p saves by denying these tools ({tool: tokens}), longest form first."""
+    n, save = len(deny), fmt_k(sum(deny.values()))
+    tools = "tool" if n == 1 else "tools"
+    return ["denying %d %s not pre-approved could save %s (p)" % (n, tools, save),
+            "p denies %d %s: saves %s" % (n, tools, save), "p saves %s" % save]
+
+
+def kept_text(entry, allowed=None):
+    """The tools not pre-approved that cck does not suggest to deny, why, and their
+    tokens; "" when there are none."""
+    kept = remote.kept(entry, allowed)
+    if not kept:
+        return ""
+    first = next(t for t in remote.LOSES if t in kept)
+    return "Better kept, so not denied: %s (%s tokens). Without %s, a session %s." % (
+        ", ".join(sorted(kept)), fmt_k(sum(kept.values())), first, remote.LOSES[first][1])
+
+
+def nothing_to_deny_text(entry, allowed=None):
+    """Why p has nothing to deny."""
+    return "Nothing to deny. " + (kept_text(entry, allowed) or
+                                  "Every claude-code-remote tool is pre-approved.")
+
+
+def remote_off_lines(pid, cwd):
+    """[(text, command to undo it | None)]: the settings that take claude-code-remote or
+    add_repo from remote-control session pid in cwd; [] for another session, and nothing
+    of a file that cannot be read. For its e page and cck sessions."""
+    if not cwd or not remote.is_remote(pid):
+        return []
+    out = []
+    off = sources.disabled_mcp_servers(cwd)
+    if off is not UNKNOWN and remote.REMOTE_SERVER in off:
+        d = sources.project_key(cwd)   # the folder ~/.claude.json has it under
+        out.append(("%s is turned off in %s (disabledMcpServers in ~/.claude.json): a "
+                    "remote-control session started like this %s. To turn it on, run this, "
+                    "then restart the session:" % (
+                        remote.REMOTE_SERVER, sources.tilde(d),
+                        remote.loss_forms(remote.LOSES)[0]),
+                    "cck mcp on %s --dir %s" % (remote.REMOTE_SERVER, shlex.quote(d))))
+    for path, rules in remote.denying("add_repo", cwd):
+        out.append(("add_repo is denied by %s in permissions.deny of %s: a remote-control "
+                    "session started like this %s. Remove that from the file by hand, then "
+                    "restart the session." % (
+                        " and ".join(rules), sources.tilde(path), remote.LOSES["add_repo"][1]),
+                    None))
+    return out
+
+
 def remote_token_usage(dir, ctx, sess, entry, prev=None, base=None):
     """TokenUsage of a running remote-control session: the folder's rows
     (or a copy of base, the session's own) plus what remote-control adds."""
@@ -1290,13 +1345,16 @@ def remote_token_usage(dir, ctx, sess, entry, prev=None, base=None):
                 detail=("remote-control pre-approves it (--allowedTools); it loads at the "
                         "start like every tool of this server." if ok else
                         "remote-control does not pre-approve it, but it still loads at the "
-                        "start (alwaysLoad). A deny rule removes it: p makes a profile.")))
+                        "start (alwaysLoad). " + (
+                            "Better kept: p does not deny it." if t in remote.KEEP else
+                            "A deny rule removes it: p makes a profile.") + _without(t))))
         old = (prev or {}).get("tools") or {}
         for t in sorted(set(old) - set(tools)):
             if remote.denied(t, entry.get("deny") or []):
                 srv.children.append(_remote_tool(
                     t, state="denied", detail="Denied in this folder's settings: gone from "
-                    "the session. It took %s tokens at the start before the deny." % fmt_k(old[t])))
+                    "the session. It took %s tokens at the start before the deny." % fmt_k(old[t])
+                    + _without(t)))
         srv.at_start = sum(tools.values()) if tools else None
         srv.estimate = est
         un = remote.unapproved(entry, allowed)
@@ -1312,9 +1370,15 @@ def remote_token_usage(dir, ctx, sess, entry, prev=None, base=None):
             srv.state = "at start"
             srv.detail = ("remote-control loads all %d tools at the start (alwaysLoad, "
                           "with no option to turn that off). " % len(tools))
-            srv.detail += ("%d are not pre-approved: denying them would save %s tokens "
-                           "(p makes a profile)." % (len(un), fmt_k(sum(un.values())))
+            deny = remote.deniable(entry, allowed)
+            srv.detail += ("%d %s not pre-approved. " % (len(un), "is" if len(un) == 1
+                                                         else "are")
                            if un else "All of them are pre-approved.")
+            srv.detail += " ".join(x for x in (
+                "Denying %s would save %s tokens (p makes a profile)." % (
+                    "them" if len(deny) == len(un) else "%d of them" % len(deny),
+                    fmt_k(sum(deny.values()))) if deny else "",
+                kept_text(entry, allowed)) if x)
             if missing:
                 srv.detail += (" Pre-approved but not offered by the server: %s."
                                % ", ".join(missing))

@@ -686,8 +686,14 @@ def _overlay_line(ln, width):
     """An overlay line wrapped to width; a command (restarts.Command) whole, or when it
     does not fit, the note that says where to get it."""
     if isinstance(ln, restarts.Command):
-        return [ln] if dwidth(ln) <= width else wrap(restarts.TOO_WIDE, width)
+        return [ln] if dwidth(ln) <= width else wrap(restarts.TOO_WIDE % ln.where,
+                                                                width)
     return wrap(ln, width)
+
+
+def set_apart(lines, width):
+    """Lines wrapped to width, each with "! " before it."""
+    return ["! " + x for ln in lines for x in wrap(ln, width - 2)]
 
 
 def wrap(text, width):
@@ -1946,6 +1952,8 @@ def _token_numbers(r):
         or "no number"
 
 
+REMOTE_KEPT_KEY = (False, ["not pre-approved, yet loaded at the start; better kept",
+                           "not pre-approved; better kept", "better kept"])
 REMOTE_TOOL_KEY = {
     "not pre-approved": (True, ["not pre-approved, yet loaded at the start: p makes a deny "
                                 "profile", "not pre-approved: p denies it", "not pre-approved"]),
@@ -1956,6 +1964,24 @@ REMOTE_TOOL_KEY = {
 }
 
 
+def _remote_row_deny(r):
+    """{tool: tokens} p denies of the claude-code-remote row r ({} for any other row)."""
+    if not r.by_remote or r.item != remote.REMOTE_SERVER or r.kind != "MCP":
+        return {}
+    return remote.deniable({"tools": {k.item: k.at_start for k in r.children
+                                      if k.state == "not pre-approved"}})
+
+
+def _remote_row_loss(r):
+    """The panel forms of what a deny of remote-control row r loses: one a deny is
+    suggested for or applied to, [] for any other."""
+    if r.kind == "MCP tool" and r.by_remote and r.state in ("not pre-approved", "denied"):
+        return ["without it, a session " + remote.LOSES[r.item][1]] + remote.loss_forms(
+            [r.item]) if r.item in remote.LOSES else []
+    return ["denied, a session " + x for x in remote.loss_forms(_remote_row_deny(r))[:1]] \
+        + remote.loss_forms(_remote_row_deny(r))
+
+
 def _remote_row_key(r):
     """(warn, key line forms) of a remote-control row of Token usage, or None for any other row."""
     if not r.by_remote:
@@ -1963,14 +1989,12 @@ def _remote_row_key(r):
     first = r.detail.split(". ")[0].rstrip(".")
     why = [first, "%s (e says why)" % r.state, r.state]
     if r.kind == "MCP tool":
-        return REMOTE_TOOL_KEY.get(r.state)
+        return REMOTE_KEPT_KEY if r.state == "not pre-approved" and r.item in remote.KEEP \
+            else REMOTE_TOOL_KEY.get(r.state)
     if r.item == remote.REMOTE_SERVER and r.kind == "MCP":
-        n = sum(1 for k in r.children if k.state == "not pre-approved")
-        save = resolve.fmt_k(sum(k.at_start for k in r.children if k.state ==
-                                 "not pre-approved" and isinstance(k.at_start, int)))
-        if n:
-            return True, ["%d tools not pre-approved: deny them to save %s tokens (p)" % (
-                n, save), "%d not pre-approved: p saves %s" % (n, save), "p saves " + save]
+        deny = _remote_row_deny(r)
+        if deny:
+            return True, resolve.deny_forms(deny)
         if r.state == "not measured" and remote.LEFT_OUT in r.detail:
             return False, ["not measured: Claude Code leaves this server out of /context runs "
                            "(e says more)", "not measured: left out of /context (e)",
@@ -1993,7 +2017,9 @@ def token_row_panel(r, width, home=None):
     first = r.detail.split(". ")[0].rstrip(".")
     warn, key = _remote_row_key(r) or (False, list(invmod.CHANGED_KEYS) if r.state == "changed"
                                        else [first, r.state] if first else [r.state or kind])
-    facts = [["~: estimated from characters", "~ estimate"]] if r.estimate else []
+    loss = _remote_row_loss(r)
+    facts = ([loss] if loss else []) + (
+        [["~: estimated from characters", "~ estimate"]] if r.estimate else [])
     facts += [["enter shows its tools"]] if r.children else []
     return panel_lines(head, key, facts + [["e explains it", "e: more"]], width, warn=warn)
 
@@ -2019,16 +2045,9 @@ def remote_panel(u, sess, d, name, width, home=None):
         return panel_lines(head, ["claude-code-remote not measured (e says why)%s" % (
             "; its prompt: %s tokens" % resolve.fmt_k(p) if isinstance(p, int) else ""),
             "claude-code-remote not measured", "not measured"], report, width)
-    un = remote.unapproved(entry, sess.get("allowed"))
-    total = resolve.fmt_k(remote.remote_total(entry))
-    if not un:
-        return panel_lines(head, ["%s tokens from remote-control; every tool is pre-approved"
-                                  % total, "%s from remote-control" % total], report, width)
-    save = resolve.fmt_k(sum(un.values()))
-    return panel_lines(head, [
-        "%s from remote-control; %d tools not pre-approved could save %s (p)" % (
-            total, len(un), save), "%d not pre-approved: p saves %s" % (len(un), save),
-        "p saves %s" % save], report, width, warn=True)
+    allowed = sess.get("allowed")
+    return panel_lines(head, invmod.remote_forms(entry, allowed), report, width,
+                       warn=bool(remote.deniable(entry, allowed)))
 
 
 def token_lines(r, u):
@@ -2041,6 +2060,9 @@ def token_lines(r, u):
             "  %s %9s %9s  %s" % (fit(k.item, nw), token_num(k.at_start, k.estimate),
                                   token_num(k.when_used, k.estimate), k.state)
             for k in r.children]
+    loss = remote.loss_lines(_remote_row_deny(r), "With the deny p suggests, a session "
+                             "started here:")
+    lines += [""] + loss if loss else []
     if r.by_remote:
         lines += [""] + remote_help_lines()
     return lines + [""] + (u.notes if u is not None else []) + [""]
@@ -2056,11 +2078,23 @@ REMOTE_ROLE = (
     "~/.claude/bridge-spawn, and never changes claude.ai account settings.")
 
 
+def remote_off_page(pid, cwd):
+    """resolve.remote_off_lines as e page lines, an empty one last; [] when there are none."""
+    out = []
+    for text, cmd in resolve.remote_off_lines(pid, cwd):
+        out.append("! " + clean(text))
+        if cmd:
+            out.append(restarts.Command("    " + clean(cmd)))
+            out[-1].where = "cck sessions"
+    return out + [""] if out else []
+
+
 def remote_help_lines():
     """The e page part on remote-control."""
     return [REMOTE_ROLE, "", remote.ARTIFACTS_WHY, "",
             "p on these rows: a profile (~/.config/cck/profiles/) that denies the tools "
-            "not pre-approved (or claude-artifacts, on its row). y merges it into the "
+            "not pre-approved, but not " + " or ".join(remote.KEEP) + " (or that denies "
+            "claude-artifacts, on its row). y merges it into the "
             "folder's .claude/settings.local.json; c saves it and shows the "
             "remote-control --settings command instead. " + remote.SETTINGS_WARNING, "",
             "To report to Claude Code (cck cannot fix these):"] + [
@@ -4440,6 +4474,8 @@ class App:
             return
         lines = ["Undo the last batch: switch it back.", ""] if undo else []
         width = getattr(self, "_screen_w", 80) - 4
+        lost = switchcmd.loss_notice(items)   # above the list: seen without scrolling
+        lines += set_apart(lost, width) + [""] if lost else []
         lines += batch_lines(items, cannot, short_path(d, self.home), width)
         if not items:
             self.overlay = ("cannot switch", lines + ["", CLOSE_TEXT])
@@ -4632,22 +4668,26 @@ class App:
                     "claude-code-remote was not measured (e says why), so there is nothing "
                     "to suggest; p on claude-artifacts offers its deny"
                     if not entry.get("tools") else
-                    "every claude-code-remote tool is pre-approved: nothing to deny")
+                    resolve.nothing_to_deny_text(entry, pl["remote"].get("allowed")))
                 return
         d = pl["dir"]
         plan = profiles.plan(d, prof)
         here = short_path(d, self.home)
-        lines = ["Profile %s (saved as %s):" % (name, short_path(
+        lost = remote.rule_loss_lines(prof["permissions"]["deny"])
+        lines = set_apart(lost, 70) + [""] if lost else []
+        left_out = "" if art else resolve.kept_text(entry, pl["remote"].get("allowed"))
+        lines += wrap(left_out, 70) + [""] if left_out else []
+        lines += ["Profile %s (saved as %s):" % (name, short_path(
             profiles.profile_path(name), self.home))]
         lines += ["  " + x for x in json.dumps(prof, indent=2).splitlines()] + [""]
         if profiles.differs(name, prof):
-            lines += ["! " + x for x in wrap(
+            lines += set_apart([
                 "A different profile %s is saved already: y or c replaces it (a copy of "
-                "the old one goes to ~/.cache/cck/backup/ first)." % name, 68)] + [""]
+                "the old one goes to ~/.cache/cck/backup/ first)." % name], 70) + [""]
         if art:
-            lines += ["! " + x for x in wrap(
+            lines += set_apart([
                 "With this deny, sessions started here can no longer publish artifacts "
-                "(claude-artifacts is turned off for them).", 68)] + [""]
+                "(claude-artifacts is turned off for them)."], 70) + [""]
         if plan["error"]:
             lines += wrap("y is not offered: " + plan["error"], 70)
         else:
@@ -4998,6 +5038,8 @@ class App:
             switch = resolve.mcp_switch_name(target)
             is_off = None if switch is None else UNKNOWN if off is UNKNOWN else switch in off
             out += [""] + mcp_lines(target, is_off)
+        if n.kind == "server" and n.name == remote.REMOTE_SERVER:
+            out += [""] + remote.server_off_lines()
         if isinstance(ref, PluginState) and plugin_facts(ref):
             out += ["", plugin_facts(ref)]
         if remote_token_row(inv, ref):
@@ -5042,7 +5084,8 @@ class App:
         inv = self.inventory()[0]
         label = remote.label(pl["remote"], pl.get("label"))
         lines = [INV_TEXT, "", "Shown: %s in %s." % (label, short_path(pl["dir"], self.home)),
-                 ""] + (inv.notes if inv is not None else [])
+                 ""] + remote_off_page(pl["remote"].get("pid"), pl["dir"]) + (
+                     inv.notes if inv is not None else [])
         self.overlay = ("explain " + label, lines + [""] + remote_help_lines() + ["", CLOSE_TEXT])
 
     def _tmux(self):
@@ -5338,6 +5381,8 @@ class App:
             lines.append(nc[:1].upper() + nc[1:])
         if self.details is not None and detail is not None:
             lines += [clean(x) for x in resolve.plugin_loads_lines(detail)]
+        off = remote_off_page(s.pid, s.cwd)
+        lines += [""] + off[:-1] if off else []
         lines += ["", mcp_text(detail) if self.details is not None else "MCP: loading…",
                   "Tmux: %s (t shows more)." % (unk(s.tmux, False) or s.tmux), "",
                   "Select a row in the right pane; e there explains it.", "", CLOSE_TEXT]

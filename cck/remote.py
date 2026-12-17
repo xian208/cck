@@ -27,6 +27,28 @@ ARTIFACTS_SERVER = "claude-artifacts"
 RUNS = 3                    # /context runs per configuration
 CACHE_VERSION = 1
 HISTORY_KEEP = 5
+# What a session cannot do without a claude-code-remote tool: {tool: (a few words, the
+# rest of "a session ...")}, the worst first. Only what the tool's own description, or
+# another tool's that names it, says (2.1.351); a tool not here gets no text.
+LOSES = {
+    "add_repo": ("other repositories", "cannot work on any repository but its own"),
+    "register_repo_root": ("an added repository's setup", "does not load an added "
+                           "repository's CLAUDE.md, skills and plugins"),
+    "confirm_repository_trust": (
+        "trust questions", "cannot ask you to trust what is attached, or to allow it your "
+        "computers and other sessions; what needs that stays refused"),
+    "request_computer_folder": ("folders on your computers", "cannot ask to use a folder on "
+                                "your own computers"),
+    "create_session": ("starting sessions", "cannot start other Claude Code sessions"),
+    "create_trigger": ("scheduled tasks", "cannot create scheduled tasks"),
+    "send_later": ("messages to itself later", "cannot schedule a message back to itself"),
+    "subscribe_pr_activity": ("pull request news", "is not told of comments, reviews and CI "
+                              "results on a pull request"),
+}
+# Not pre-approved, but never suggested for a deny: another repository needs all three.
+KEEP = ("add_repo", "confirm_repository_trust", "register_repo_root")
+WITH_DENY = "With this deny, a session started here:"
+WITHOUT_SERVER = "Without claude-code-remote, a remote-control session started here:"
 BRIDGE_DEPTH = 4   # ancestors looked at (a bg-pty-host wrapper sits between)
 TIME = "%Y-%m-%dT%H:%M:%S"
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
@@ -950,6 +972,12 @@ def ended_count(sessions=None):
     return sum(1 for n in names if n not in live)
 
 
+def is_remote(pid):
+    """Is process pid a session remote-control started (as find_sessions finds them)?"""
+    args = _read_cmdline(pid) if sources._is_int(pid) else None
+    return bool(args) and parse_cmdline(args) is not None
+
+
 def still_running(sess):
     """Is the session's process still the one found (same --mcp-config)?"""
     args = _read_cmdline(sess["pid"])
@@ -1079,16 +1107,31 @@ def summarize(runs_with, runs_without):
             "failed_runs": len(runs_with) + len(runs_without) - len(ok_with) - len(ok_without)}
 
 
+def _deny_in(path):
+    """The permissions.deny rules of a settings file; [] when it has none or cannot be read."""
+    data = sources.read_json(path)
+    perms = data.get("permissions") if isinstance(data, dict) else None
+    deny = perms.get("deny") if isinstance(perms, dict) else None
+    return list(dict.fromkeys(x for x in deny if isinstance(x, str))) \
+        if isinstance(deny, list) else []
+
+
 def deny_rules(cwd):
     """The permissions.deny rules of the folder's .claude/settings*.json."""
-    out = []
-    for name in ("settings.local.json", "settings.json"):
-        data = sources.read_json(os.path.join(cwd, ".claude", name)) if cwd else UNKNOWN
-        perms = data.get("permissions") if isinstance(data, dict) else None
-        deny = perms.get("deny") if isinstance(perms, dict) else None
-        if isinstance(deny, list):
-            out += [x for x in deny if isinstance(x, str) and x not in out]
-    return out
+    return list(dict.fromkeys(
+        x for name in ("settings.local.json", "settings.json") if cwd
+        for x in _deny_in(os.path.join(cwd, ".claude", name))))
+
+
+def denying(tool, cwd):
+    """[(settings file, its rules that deny the claude-code-remote tool)] of every file
+    Claude Code reads in cwd (user, project, local, and the repository's local one)."""
+    layers = sources.read_settings_layers(cwd).values()
+    # each file on its own: the layers hold the two local files merged, and only one path
+    paths = [x.path for x in layers if not x.same_as_user] + [
+        os.path.join(cwd, ".claude", "settings.local.json")]
+    found = [(p, [r for r in _deny_in(p) if denied(tool, [r])]) for p in dict.fromkeys(paths)]
+    return [(p, rules) for p, rules in found if rules]
 
 
 def denied(tool, rules):
@@ -1207,3 +1250,39 @@ def unapproved(entry, allowed=None):
     """{tool: tokens} of the measured tools not pre-approved."""
     allowed = set(entry.get("allowed") or [] if allowed is None else allowed)
     return {t: n for t, n in (entry.get("tools") or {}).items() if t not in allowed}
+
+
+def deniable(entry, allowed=None):
+    """{tool: tokens} of the tools a suggested profile denies: unapproved without KEEP."""
+    return {t: n for t, n in unapproved(entry, allowed).items() if t not in KEEP}
+
+
+def kept(entry, allowed=None):
+    """{tool: tokens} of the tools not pre-approved that the suggestion leaves out."""
+    return {t: n for t, n in unapproved(entry, allowed).items() if t in KEEP}
+
+
+def loss_lines(tools, head):
+    """head and what a session cannot do without these tools, one line each; [] when
+    LOSES has none of them."""
+    out = ["  - %s (%s)" % (LOSES[t][1], t) for t in LOSES if t in tools]
+    return [head] + out if out else []
+
+
+def rule_loss_lines(rules):
+    """loss_lines of what deny rules take away (a whole-server rule: everything)."""
+    return loss_lines([t for t in LOSES if denied(t, rules)], WITH_DENY)
+
+
+def server_off_lines():
+    """What a session loses with the server turned off: no tool names, short enough to be
+    seen above a list on an 80x24 screen."""
+    return [WITHOUT_SERVER] + ["  - " + long for _, long in LOSES.values()]
+
+
+def loss_forms(tools):
+    """"loses: a, b, c", then shorter forms ("loses: a +2 more"); [] when LOSES has none."""
+    words = [LOSES[t][0] for t in LOSES if t in tools]
+    return ["loses: " + ", ".join(words[:k]) + (
+        " +%d more" % (len(words) - k) if k < len(words) else "")
+        for k in range(len(words), 0, -1)]

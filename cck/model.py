@@ -222,6 +222,10 @@ context_start_json(c) -> dict; fmt_k(n) -> str
 session_token_parts(transcript) -> dict | UNKNOWN
 token_usage(dir, ctx, session=None, parts=None) -> TokenUsage
 remote_token_usage(dir, ctx, sess, entry, prev=None) -> TokenUsage
+deny_forms(deny) -> list[str]          # what p saves by denying {tool: tokens}
+kept_text(entry, allowed=None) -> str; nothing_to_deny_text(entry, allowed=None) -> str
+remote_off_lines(pid, cwd) -> list[(text, command | None)]   # settings that take
+    # claude-code-remote or add_repo from a remote-control session
 sort_token_rows(rows); token_total(row); estimate_tokens(chars); token_usage_json(u)
 tool_usage(dir) -> dict                # transcript use counts, "here" and "all"
 switch_now(switch_id, dir, scope=None) -> bool | None   # setting in the files now
@@ -236,6 +240,10 @@ plan_delete, delete(item_id) (write exception 3), unsafe_reason, memory_files.
 cck/cli.py: main(argv=None) -> int; cck/tui.py: run(start_dir) -> int.
 cck/remote.py: input_box(tmux, pid=None) / parse_input_box(screen) -> BOX_EMPTY | BOX_TEXT
 | None; socket_of(pid) -> str | None (its tmux server's socket, if this user owns it).
+LOSES {tool: (few words, "cannot ...")}: what a session loses without it (the only place
+these words are); KEEP: tools never suggested for a deny; deniable / kept(entry, allowed=None)
+-> {tool: tokens}; denying(tool, cwd) -> [(settings file, rules)]; is_remote(pid) -> bool;
+loss_lines(tools, head), rule_loss_lines(rules), server_off_lines(), loss_forms(tools).
 cck/restarts.py: Rules(only, unattended, idle_minutes); reasons, needed, hold, plan_all,
 run (a Skip result: held back at the last check, not a failure).
 cck/restartcmd.py: main(args, out, err=None, inp=None) -> int; wait(query, rules, out,

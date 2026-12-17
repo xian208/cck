@@ -118,11 +118,11 @@ def save(name, data):
 
 
 def suggest(entry, allowed=None, artifacts=False, tools=True):
-    """The profile that denies the tools not pre-approved and/or claude-artifacts."""
+    """The profile that denies remote.deniable's tools and/or claude-artifacts."""
     deny = []
     if tools and isinstance(entry, dict):
         deny += ["mcp__%s__%s" % (remote.REMOTE_SERVER, t)
-                 for t in sorted(remote.unapproved(entry, allowed))]
+                 for t in sorted(remote.deniable(entry, allowed))]
     if artifacts:
         deny.append("mcp__" + remote.ARTIFACTS_SERVER)
     return {"permissions": {"deny": deny}} if deny else {}
@@ -165,6 +165,12 @@ def _get(d, key, kind):
     return d.get(key) if isinstance(d.get(key), kind) else kind()
 
 
+def _added_deny(old, new):
+    """The permissions.deny rules of new that old does not have."""
+    da, db = (_get(_get(x, "permissions", dict), "deny", list) for x in (old, new))
+    return [r for r in db if r not in da]
+
+
 def diff_lines(old, new):
     """What merge changed, one line each (env values may be secrets: not shown)."""
     lines = []
@@ -177,10 +183,7 @@ def diff_lines(old, new):
             elif a[k] != b[k]:
                 lines.append("change %s.%s: %s" % (key, k, "%s -> %s" % (
                     json.dumps(a[k]), json.dumps(b[k])) if key != "env" else "new value"))
-    da = _get(_get(old, "permissions", dict), "deny", list)
-    lines += ["add    permissions.deny: %s" % r
-              for r in _get(new, "permissions", dict).get("deny") or [] if r not in da]
-    return lines
+    return lines + ["add    permissions.deny: %s" % r for r in _added_deny(old, new)]
 
 
 def settings_path(d):
@@ -217,16 +220,18 @@ def _check_folder(d):
 
 
 def plan(d, profile):
-    """What apply(d, profile) would change. Reads only."""
+    """What apply(d, profile) would change ("deny": the rules it adds). Reads only."""
     path = settings_path(d)
     try:
         profile = validate(profile)
         _check_folder(d)
         _, st, data = _read_settings(path)
-        lines = diff_lines(data, merge(data, profile))
+        new = merge(data, profile)
     except ProfileError as e:
-        return {"path": path, "exists": os.path.lexists(path), "lines": [], "error": str(e)}
-    return {"path": path, "exists": st is not None, "lines": lines, "error": None}
+        return {"path": path, "exists": os.path.lexists(path), "lines": [], "deny": [],
+                "error": str(e)}
+    return {"path": path, "exists": st is not None, "lines": diff_lines(data, new),
+            "deny": _added_deny(data, new), "error": None}
 
 
 def apply(d, profile, _before_replace=None):

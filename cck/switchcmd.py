@@ -6,7 +6,7 @@ import os
 import shlex
 import sys
 
-from . import ask, mcpswitch, profiles, resolve, sources
+from . import ask, mcpswitch, profiles, remote, resolve, sources
 from .model import UNKNOWN, PluginState, Skill
 
 BACKUP_LINE = "Backup first: ~/.cache/cck/backup/"
@@ -44,6 +44,13 @@ def skill_item(it, n, on, d, layers):
         it["note"] = "the %s settings turn it off too, or cannot be read" % plan["layer"]
     it.update(kind="skill", plan=plan, where=where)
     return it
+
+
+def loss_notice(items):
+    """What a batch that turns claude-code-remote off takes away, as lines; else []."""
+    off = any(it["kind"] == "mcp" and it["switch"] == remote.REMOTE_SERVER and not it["on"]
+              for it in items)
+    return remote.server_off_lines() if off else []
 
 
 def skill_main(args, out):
@@ -239,6 +246,9 @@ def _main(kind, args, out):
         return done(1)
     if not items:
         return done(0)
+    lost = loss_notice(items)
+    if lost:
+        doc["notice"] = "\n".join(lost)
     width = max(len(tui.clean(it["name"])) for it in items)
     text.write("Turn %s in %s:\n", word, here)
     for it in items:
@@ -267,6 +277,8 @@ def _main(kind, args, out):
         if it["kind"] == "mcp" and it["connector"] and not on:
             text.write("\n".join(tui.mcp_account_steps(tui.clean(it["name"]))) + "\n")
     text.write(BACKUP_LINE + "\n")
+    if lost:
+        text.write("\n" + "\n".join(tui.set_apart(lost, 78)) + "\n\n")
     if args.dry_run:
         return done(0)
     what = "turn %s %s" % ("skills" if kind == "skill" else "MCP servers", word)
