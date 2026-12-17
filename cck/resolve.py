@@ -1285,28 +1285,39 @@ def nothing_to_deny_text(entry, allowed=None):
                                   "Every claude-code-remote tool is pre-approved.")
 
 
+def _and(names):
+    """"a, b and c"."""
+    return " and ".join(x for x in (", ".join(names[:-1]), names[-1]) if x)
+
+
 def remote_off_lines(pid, cwd):
     """[(text, command to undo it | None)]: the settings that take claude-code-remote or
-    add_repo from remote-control session pid in cwd; [] for another session, and nothing
-    of a file that cannot be read. For its e page and cck sessions."""
+    one of remote.KEEP from remote-control session pid in cwd, one for each file; [] for
+    another session, and nothing of a file that cannot be read. Managed settings and a
+    file given with remote-control --settings are not looked at (remote.denying). For its
+    e page and cck sessions."""
     if not cwd or not remote.is_remote(pid):
         return []
     out = []
+    denies = remote.denying([t for t in remote.LOSES if t in remote.KEEP], cwd)
     off = sources.disabled_mcp_servers(cwd)
     if off is not UNKNOWN and remote.REMOTE_SERVER in off:
         d = sources.project_key(cwd)   # the folder ~/.claude.json has it under
         out.append(("%s is turned off in %s (disabledMcpServers in ~/.claude.json): a "
-                    "remote-control session started like this %s. To turn it on, run this, "
+                    "remote-control session started like this %s. %sTo turn it on, run this, "
                     "then restart the session:" % (
                         remote.REMOTE_SERVER, sources.tilde(d),
-                        remote.loss_forms(remote.LOSES)[0]),
+                        remote.loss_forms(remote.LOSES)[0],
+                        "Turning it on is not enough: remove the deny rules named below "
+                        "too. " if denies else ""),
                     "cck mcp on %s --dir %s" % (remote.REMOTE_SERVER, shlex.quote(d))))
-    for path, rules in remote.denying("add_repo", cwd):
-        out.append(("add_repo is denied by %s in permissions.deny of %s: a remote-control "
-                    "session started like this %s. Remove that from the file by hand, then "
-                    "restart the session." % (
-                        " and ".join(rules), sources.tilde(path), remote.LOSES["add_repo"][1]),
-                    None))
+    for path, rules, tools in denies:
+        out.append(("%s denied by %s in permissions.deny of %s: a remote-control session "
+                    "started like this %s. Remove %s from the file by hand, then restart the "
+                    "session." % (
+                        _and(tools) + (" is" if len(tools) == 1 else " are"), _and(rules),
+                        sources.tilde(path), "; it ".join(remote.LOSES[t][1] for t in tools),
+                        "that rule" if len(rules) == 1 else "those rules"), None))
     return out
 
 

@@ -1123,15 +1123,18 @@ def deny_rules(cwd):
         for x in _deny_in(os.path.join(cwd, ".claude", name))))
 
 
-def denying(tool, cwd):
-    """[(settings file, its rules that deny the claude-code-remote tool)] of every file
-    Claude Code reads in cwd (user, project, local, and the repository's local one)."""
+def denying(tools, cwd):
+    """[(settings file, its rules that deny one of these claude-code-remote tools, the
+    tools they deny)] of the user, project, local and the repository's local settings
+    of cwd. Not looked at: managed settings, and a file given with remote-control
+    --settings (a cck profile)."""
     layers = sources.read_settings_layers(cwd).values()
     # each file on its own: the layers hold the two local files merged, and only one path
     paths = [x.path for x in layers if not x.same_as_user] + [
         os.path.join(cwd, ".claude", "settings.local.json")]
-    found = [(p, [r for r in _deny_in(p) if denied(tool, [r])]) for p in dict.fromkeys(paths)]
-    return [(p, rules) for p, rules in found if rules]
+    found = [(p, [r for r in _deny_in(p) if any(denied(t, [r]) for t in tools)])
+             for p in dict.fromkeys(paths)]
+    return [(p, rules, [t for t in tools if denied(t, rules)]) for p, rules in found if rules]
 
 
 def denied(tool, rules):

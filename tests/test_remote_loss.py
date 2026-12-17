@@ -506,7 +506,7 @@ class LaterTest(LossBase):
             self.deny(path)
             (text, cmd), = self.lines()
             self.assertIsNone(cmd)
-            self.assertIn("denied by %s in permissions.deny of %s:" % (
+            self.assertIn("add_repo is denied by %s in permissions.deny of %s:" % (
                 self.RULE, sources.tilde(path)), text)
             self.assertIn(CANNOT_REPO, text)
             if old is None:
@@ -536,6 +536,58 @@ class LaterTest(LossBase):
         self.assertEqual(len(texts), 2)
         self.assertIn("mcp__%s and %s* in" % (SERVER, PREFIX), texts[0])
         self.assertIn(self.RULE, texts[1])
+
+    def test_one_of_the_three_says_its_own_loss(self):
+        for t in remote.KEEP:
+            self.deny(self.fx.path(".claude", "settings.json"), [PREFIX + t])
+            (text, _), = self.lines()
+            self.assertTrue(text.startswith("%s is denied by %s%s in " % (t, PREFIX, t)), text)
+            self.assertIn("Remove that rule from", text)
+            for other in remote.LOSES:
+                (self.assertIn if other == t else self.assertNotIn)(words(other), text)
+
+    def test_all_three_in_the_user_file_and_tools_of_the_users_choice(self):
+        rules = [PREFIX + t for t in (*remote.KEEP, "create_trigger")]
+        self.deny(self.fx.path(".claude", "settings.json"), rules + rules)
+        (text, _), = self.lines()
+        self.assertTrue(text.startswith(
+            "add_repo, register_repo_root and confirm_repository_trust are denied by "), text)
+        for t in remote.KEEP:
+            self.assertEqual(text.count(PREFIX + t), 1)
+            self.assertIn(words(t), text)
+        self.assertIn("Remove those rules from", text)
+        self.assertNotIn("create_trigger", text)
+        self.assertNotIn(words("create_trigger"), text)
+
+    def test_rules_over_two_files_each_with_its_own(self):
+        self.deny(self.fx.path(".claude", "settings.json"), [self.RULE])
+        self.deny(os.path.join(self.server, ".claude", "settings.local.json"),
+                  [PREFIX + "register_repo_root"])
+        (user, _), (local, _) = self.lines()
+        self.assertIn("~/.claude/settings.json:", user)
+        self.assertIn("settings.local.json:", local)
+        self.assertIn(CANNOT_REPO, user)
+        self.assertNotIn("register_repo_root", user)
+        self.assertIn(words("register_repo_root"), local)
+        self.assertNotIn("add_repo", local)
+
+    def test_whole_server_rule_listed_once(self):
+        self.deny(self.fx.path(".claude", "settings.json"), ["mcp__" + SERVER])
+        (text, _), = self.lines()
+        self.assertEqual(text.count("mcp__" + SERVER), 1)
+        for t in remote.KEEP:
+            self.assertIn(words(t), text)
+
+    def test_server_off_and_rules_both_shown(self):
+        self.turn_off(self.server)
+        (text, _), = self.lines()
+        self.assertNotIn("not enough", text)
+        self.deny(self.fx.path(".claude", "settings.json"), [PREFIX + "register_repo_root"])
+        (text, cmd), (rule, none) = self.lines()
+        self.assertIn("Turning it on is not enough: remove the deny rules named below", text)
+        self.assertIn("cck mcp on", cmd)
+        self.assertIn("register_repo_root is denied by", rule)
+        self.assertIsNone(none)
 
     def test_another_tool_denied_says_nothing(self):
         self.deny(self.fx.path(".claude", "settings.json"), [PREFIX + "create_trigger",
