@@ -1534,7 +1534,8 @@ def _with_stale_diffs(sessions, details):
             s = dataclasses.replace(s, pending=o.pending, pending_agents=o.pending_agents,
                                     reloaded_at=o.reloaded_at, relisting=o.relisting,
                                     mcp_restart=o.mcp_restart,
-                                    plugin_restart=o.plugin_restart)
+                                    plugin_restart=o.plugin_restart,
+                                    plugin_restart_ids=o.plugin_restart_ids)
         out.append(s)
     return out
 
@@ -3756,6 +3757,11 @@ class App:
             self.status = "%s is %s: restart it once it is idle" % (
                 resolve.session_display(busy[0]), unk(busy[0].state) or busy[0].state)
             return
+        held = [(x, w) for x, w in ((x, restarts.hold(x)) for x in under) if w]
+        if held:
+            self.status = "%s: %s; not restarted" % (
+                resolve.session_display(held[0][0]), held[0][1])
+            return
         names = ", ".join(resolve.session_display(x) for x in under)
         lines = ["Restart %s?" % names, ""]
         lines += restarts.how_lines(plan)
@@ -3786,10 +3792,12 @@ class App:
         if not p["plans"]:
             self.status = "nothing restarted: " + "; ".join(
                 (["busy: " + ", ".join(p["busy"])] if p["busy"] else [])
+                + (["would lose work: " + ", ".join(p["held"])] if p["held"] else [])
                 + (["cannot restart: " + ", ".join(p["cannot"])] if p["cannot"] else []))
             return
         lines = restarts.lines(p)
-        lines += ([""] if p["busy"] or p["cannot"] or p["checking"] else []) + [
+        lines += ([""] if p["busy"] or p["held"] or p["cannot"] or p["checking"]
+                  else []) + [
             "y restart   any other key: cancel"]
         self.overlay = ("restart sessions", lines)
         self.session_restart_plan = p["plans"]

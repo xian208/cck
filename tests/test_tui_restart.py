@@ -109,6 +109,26 @@ class SessionRestartTest(Base):
         self.assertIsNone(app.overlay)
         self.assertIn("once it is idle", app.status)
 
+    def test_unsent_text_is_not_lost(self):
+        app = self.app_on_session()
+        self.box.return_value = remote.BOX_TEXT
+        plan = dict(PLAN, pid=901, kind="claude")
+        with mock.patch.object(remote, "restart_plan", return_value=plan), \
+                mock.patch.object(remote, "bridge_of", return_value=None):
+            app.handle_key("R")
+        self.assertIsNone(app.overlay)
+        self.assertIn("unsent text in its input box; not restarted", app.status)
+        # typed between the question and y
+        self.box.return_value = remote.BOX_EMPTY
+        with mock.patch.object(remote, "restart_plan", return_value=plan), \
+                mock.patch.object(remote, "bridge_of", return_value=None):
+            app.handle_key("R")
+            self.box.return_value = remote.BOX_TEXT
+            with mock.patch.object(remote, "restart", return_value=None) as run:
+                app.handle_key("y")
+        run.assert_not_called()
+        self.assertIn("unsent text in its input box now: not restarted", app.status)
+
     def test_y_restarts(self):
         app = self.app_on_session()
         with mock.patch.object(remote, "restart_plan", return_value=PLAN), \
@@ -220,6 +240,15 @@ class RestartAllTest(Base):
         self.app.details = None   # loading: an old value is not a reason yet
         self.press_A()
         self.assertIn("still checking", self.app.status)
+
+    def test_held_sessions_named(self):
+        a = self.ss[0]
+        a.version = "2.1.346"
+        self.box.return_value = remote.BOX_TEXT
+        self.press_A()
+        self.assertIsNone(self.app.overlay)
+        self.assertIn("would lose work: %s (unsent text in its input box)"
+                      % resolve.session_display(a), self.app.status)
 
     def test_while_loading_only_the_version_counts(self):
         self.ss[0].pending = dict(NONE, **{"+": 2})

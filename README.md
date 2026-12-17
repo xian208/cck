@@ -85,6 +85,7 @@ Each one lists what it will do and asks `y`; `--yes` skips the question,
 ```
 cck restart                    # like A: restart every idle session marked !
 cck restart docs               # only sessions whose name or folder has "docs"
+cck restart --plugins-from my-marketplace   # only for old copies of its plugins
 cck skill off brainstorming    # turn a skill off in this folder
 cck skill on brainstorming     # and back on
 cck mcp off github             # turn an MCP server off in this folder
@@ -93,10 +94,57 @@ cck mcp on github --yes        # and back on, without asking
 
 They exit with 0 when done or when there is nothing to do, 1 when something
 failed or could not be changed, or when you answer no, and 2 when they would
-have to ask but are not run in a terminal (add `--yes`). A skill of a plugin
+have to ask but are not run in a terminal (add `--yes`). For `cck restart`, a
+session skipped because it is busy or would lose work is not a failure (0). A skill of a plugin
 cannot be turned off alone: turn off the plugin with `claude plugin disable`.
 To update plugins without the screen, use `claude plugin marketplace update` and
 `claude plugin update <name>`, then `cck restart`.
+
+### From a timer
+
+```
+cck restart --unattended --yes --plugins-from my-marketplace
+```
+
+`R`, `A` and `cck restart` never restart a claude whose input box holds text you
+have not sent. `--unattended` also skips a session that has been idle for less
+than `--idle-minutes` (default 10), that has a `/loop` wakeup or a session-only
+cron job to come (Claude Code shows such a session as idle), or whose input box
+cannot be read (outside tmux, a dialog open, the pane in copy mode). Busy covers
+a running background shell or subagent and a waiting permission prompt or
+question. Each check is made again just before each restart, for every session
+of a remote-control too. The sessions in a remote-control's worktrees come back
+only when next opened in claude.ai or the app; the restart says which.
+
+`--wait` keeps going instead of skipping: while a session that needs a restart is
+busy or held back, it looks again every minute, until each has been restarted once,
+and again after a plugin update that comes meanwhile (it checks for one again just before it
+ends). A session whose state is not known yet, such as one that has had no message,
+is named once and not waited for. `--watch FILE` makes a change to FILE count as
+the update instead of `installed_plugins.json`. Only one `--wait` runs at a time.
+
+### After each plugin update
+
+```
+cck trigger install --plugins-from my-marketplace
+cck trigger status
+cck trigger remove
+```
+
+`install` writes two systemd user units: one watches Claude Code's
+`installed_plugins.json` and, when a plugin update rewrites it, starts
+`cck restart --unattended --wait --yes` with the options you gave; it also runs
+once each time you log in. `--watch FILE` watches another file, and passes the
+same `--watch` to `cck restart`. `--dry-run` shows the units without writing them
+or checking for systemd.
+`status` shows whether they are on and the last lines of their log; `remove`
+stops and deletes them. Neither touches a unit that cck did not write.
+
+Limits: Linux with a systemd user manager only (elsewhere, run `cck restart` from
+a timer of your own). To run while you are logged out it needs linger;
+`install` tries to turn it on (`--no-linger` does not), and `remove` leaves it
+as it is. A draft typed in claude.ai or the app for a remote-control session
+cannot be seen, so such a session can be restarted with it unsent.
 
 ## What it changes
 

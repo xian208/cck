@@ -2124,9 +2124,10 @@ def plugin_loads_lines(detail, unknown=True):
 
 
 def _plugin_restart(detail, states):
+    """(["name 1.2 → 1.3"], [its plugin id]) of the plugins on an old copy."""
     names = {st.plugin.id: st.plugin.name for st in states}
-    return [plugin_update_text(names[pid], x) for pid, x in sorted(
-        detail.plugin_loads.items(), key=lambda kv: names[kv[0]]) if x["stale"]]
+    old = sorted((names[pid], pid, x) for pid, x in detail.plugin_loads.items() if x["stale"])
+    return [plugin_update_text(n, x) for n, _, x in old], [pid for _, pid, _ in old]
 
 
 def _deferred_plugins(detail, ctx):
@@ -2205,7 +2206,7 @@ def _finish(detail, ctx):
     s.mcp_restart = _mcp_restart(s)
     states = ctx[1] if ctx else []
     detail.plugin_loads = plugin_loads(s, states)
-    s.plugin_restart = _plugin_restart(detail, states)
+    s.plugin_restart, s.plugin_restart_ids = _plugin_restart(detail, states)
     inv = sources.invoked_skills(s.transcript) if s.transcript else UNKNOWN
     detail.invoked = sorted(inv) if inv is not UNKNOWN else UNKNOWN
     detail.leaves = session_tree(detail, ctx, agents)
@@ -2878,6 +2879,7 @@ def session_list():
             s.tmux = _get(f, "tmux", NA)
             s.proc_start = _get(f, "procStart", UNKNOWN)
             s.updated_at_ms = _get(f, "updatedAt", UNKNOWN)
+            s.state_since_ms = _get(f, "statusUpdatedAt", UNKNOWN)
         elif kind == "interactive":
             s.tmux = s.proc_start = UNKNOWN
         s.transcript = sources.transcript_path(cwd, sid) if cwd and sid else None

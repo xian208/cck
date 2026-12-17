@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -10,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from helpers import Base
 
-from cck import ask, cli, remote, resolve, restartcmd
+from cck import ask, cli, remote, resolve, restartcmd, sources
 from cck.model import UNKNOWN, Session, SessionDetail
 
 NONE = {"+": 0, "-": 0, "?": 0}
@@ -23,6 +24,11 @@ class Tty(io.StringIO):
 
     def isatty(self):
         return self.tty
+
+
+def flat(text):
+    """text with its line wrapping undone."""
+    return " ".join(text.split())
 
 
 def session(n, **kw):
@@ -46,6 +52,7 @@ class RestartCmdTest(Base):
                    session(3)]
         self.now = None   # the sessions read again at y (default: self.ss)
         self.bridge = {}   # pid -> remote-control pid
+        self.extra = {}   # pid -> more plan fields
         self.enterContext(mock.patch.object(
             resolve, "session_details",
             side_effect=lambda: [SessionDetail(session=s) for s in self.ss]))
@@ -62,8 +69,9 @@ class RestartCmdTest(Base):
     def plan(self, pid, tmux, sid):
         if pid in self.bridge:
             pid = self.bridge[pid]
-        return {"pid": pid, "argv": ["claude", "--resume", sid], "cwd": "/w", "kind": "claude",
-                "pane": "%" + tmux.rsplit("%", 1)[1], "shell": 1}
+        return dict({"pid": pid, "argv": ["claude", "--resume", sid], "cwd": "/w",
+                     "kind": "claude", "pane": "%" + tmux.rsplit("%", 1)[1], "shell": 1},
+                    **self.extra.get(pid, {}))
 
     def cmd(self, *argv, answer="y\n", tty=True):
         out, err = io.StringIO(), io.StringIO()
@@ -127,9 +135,9 @@ class RestartCmdTest(Base):
         self.ss[0].state = "idle"
         self.now = [session(1), session(2, state="busy")]
         code, out, _ = self.cmd("--yes")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)   # skipped, not failed
         self.assertEqual(self.restarted(), [901])
-        self.assertIn("restarted s1\ns2 is busy now: not restarted\n", out)
+        self.assertIn("restarted s1\nskipped: s2 is busy now: not restarted\n", out)
 
     def test_sessions_cannot_be_read_again_at_y(self):
         self.now = UNKNOWN
@@ -174,28 +182,125 @@ class RestartCmdTest(Base):
         self.assertEqual(self.restarted(), [902])
         self.assertNotIn("restarted s1", out)
 
+    def unattended_ready(self, minutes=30):
+        """Every session idle for minutes, with nothing scheduled."""
+        since = int((time.time() - minutes * 60) * 1000)
+        for x in self.ss:
+            x.state_since_ms, x.transcript, x.started_at_ms = since, "/t.jsonl", 0
+        self.enterContext(mock.patch.object(sources, "pending_schedules", return_value=[]))
+
+    def test_plugins_from_counts_only_that_marketplace(self):
+        # s1: only Claude Code behind; s2: a skill diff; s3: another marketplace's plugin
+        self.ss[2].plugin_restart = ["context7 aaa → bbb"]
+        self.ss[2].plugin_restart_ids = ["context7@claude-plugins-official"]
+        code, out, _ = self.cmd("--plugins-from", "seanyeh77-skills", "--yes")
+        self.assertEqual((code, self.restarted()), (0, []))
+        self.assertIn("No session needs a restart.", out)
+        self.ss[2].plugin_restart.append("lean-dev-flow 1.20.1 → 1.23.0")
+        self.ss[2].plugin_restart_ids.append("lean-dev-flow@seanyeh77-skills")
+        d = json.loads(self.cmd("--plugins-from", "seanyeh77-skills", "--dry-run", "--json")[1])
+        self.assertEqual(d["rows"], [{"name": "s3", "reasons": "lean-dev-flow 1.20.1 → 1.23.0"}])
+        with mock.patch.object(sources, "installed_records", return_value={
+                "lean-dev-flow@seanyeh77-skills": {}}):
+            code, out, err = self.cmd("--plugins-from", "other,seanyeh77-skills", "--yes")
+        self.assertEqual((code, self.restarted()), (0, [903]))
+        # a mistyped name would never restart anything from a timer: say so
+        self.assertEqual(err, "cck: no installed plugin is from marketplace other\n")
+
+    def test_unattended_holds_a_short_idle(self):
+        self.unattended_ready(minutes=3)
+        code, out, _ = self.cmd("--unattended", "--yes")
+        self.assertEqual((code, self.restarted()), (0, []))
+        out = flat(out)
+        self.assertIn("Skipped, would lose work or not idle long enough: s1 (idle 3 min, "
+                      "less than 10), s2 (idle 3 min, less than 10)", out)
+        d = json.loads(self.cmd("--unattended", "--dry-run", "--json")[1])
+        self.assertEqual(len(d["held"]), 2)
+        code, out, _ = self.cmd("--unattended", "--idle-minutes", "2", "--yes")
+        self.assertEqual((code, self.restarted()), (0, [901, 902]))
+        self.assertEqual(self.cmd("--unattended", "--idle-minutes", "-1", "--yes")[0], 2)
+        self.assertNotEqual(self.cmd("--unattended", "--idle-minutes", "0", "--dry-run")[0], 2)
+
+    def test_unattended_holds_scheduled_work(self):
+        self.unattended_ready()
+        sources.pending_schedules.return_value = ["a /loop wakeup at 07:38"]
+        code, out, _ = self.cmd("--unattended", "--yes")
+        self.assertEqual((code, self.restarted()), (0, []))
+        out = flat(out)
+        self.assertIn("s1 (has a /loop wakeup at 07:38)", out)
+
+    def test_draft_typed_before_the_keys_skips(self):
+        self.unattended_ready()
+        boxes = iter([remote.BOX_EMPTY] * 2 + [remote.BOX_TEXT] + [remote.BOX_EMPTY] * 9)
+        self.box.side_effect = lambda tmux, pid: next(boxes)   # s1 gets a draft after the question
+        code, out, _ = self.cmd("--unattended", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.restarted(), [902])
+        self.assertIn("skipped: s1: unsent text in its input box now: not restarted\n", out)
+        self.box.side_effect = None
+        self.box.return_value = remote.BOX_TEXT   # without --unattended too
+        self.run_.reset_mock()
+        code, out, _ = self.cmd("--yes")
+        self.assertEqual((code, self.restarted()), (0, []))
+        out = flat(out)
+        self.assertIn("s1 (unsent text in its input box)", out)
+
+    def test_unreadable_box_skipped_only_unattended(self):
+        self.unattended_ready()
+        self.box.return_value = None
+        code, out, _ = self.cmd("--unattended", "--yes")
+        self.assertEqual((code, self.restarted()), (0, []))
+        out = flat(out)
+        self.assertIn("s1 (its input box cannot be read)", out)
+        code, out, _ = self.cmd("--yes")
+        self.assertEqual((code, self.restarted()), (0, [901, 902]))
+
+    def test_a_failed_restart_is_exit_1_a_skip_is_not(self):
+        self.run_.side_effect = lambda pl: "tmux could not send Ctrl-C" if pl["pid"] == 902 \
+            else None
+        d = json.loads(self.cmd("--json", "--yes", tty=False)[1])
+        self.assertEqual([(r["names"], r["restarted"], r["skipped"], r["error"])
+                          for r in d["results"]],
+                         [("s1", True, False, None), ("s2", False, False,
+                                                       "s2: tmux could not send Ctrl-C")])
+        self.assertEqual(self.cmd("--yes")[0], 1)
+
+    def test_worktree_sessions_come_back_when_opened(self):
+        self.bridge = {901: 700, 903: 700}   # s1 in the remote-control's folder, s3 not
+        self.extra = {700: {"kind": "bridge", "cwd": "/w/s1"}}
+        _, out, _ = self.cmd("--dry-run")
+        out = flat(out)
+        self.assertIn("Back only when next opened (in claude.ai or the app), as the "
+                      "sessions of a remote-control's worktrees are: s3", out)
+        d = json.loads(self.cmd("--dry-run", "--json")[1])
+        self.assertEqual([r["later"] for r in d["restart"]], [["s3"], []])
+        _, out, _ = self.cmd("--yes")
+        self.assertIn("restarted s1, s3 (back when next opened: s3)\n", out)
+        d = json.loads(self.cmd("--yes", "--json", tty=False)[1])
+        self.assertEqual(d["results"][0]["later"], ["s3"])
+
     def test_gone_at_restart_time(self):
         self.now = [session(2, pending=dict(NONE, **{"+": 2})), session(3)]
         code, out, _ = self.cmd("--yes")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)   # skipped, not failed
         self.assertEqual(self.restarted(), [902])
-        self.assertIn("s1: no longer running: not restarted\nrestarted s2\n", out)
+        self.assertIn("skipped: s1: no longer running: not restarted\nrestarted s2\n", out)
 
     def test_restarted_meanwhile_by_another_run(self):
         self.now = [session(1, pid=1901), self.ss[1], self.ss[2]]   # same id, new process
         code, out, _ = self.cmd("--yes")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)   # skipped, not failed
         self.assertEqual(self.restarted(), [902])
-        self.assertIn("s1 was restarted meanwhile: not restarted again\nrestarted s2\n", out)
+        self.assertIn("skipped: s1 was restarted meanwhile: not restarted again\nrestarted s2\n", out)
 
     def test_busy_between_two_restarts(self):
         def restart(pl):   # while s1 restarts, the user types into s2
             self.now = [session(1), session(2, state="busy"), session(3)]
         self.run_.side_effect = restart
         code, out, _ = self.cmd("--yes")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)   # skipped, not failed
         self.assertEqual(self.restarted(), [901])
-        self.assertIn("restarted s1\ns2 is busy now: not restarted\n", out)
+        self.assertIn("restarted s1\nskipped: s2 is busy now: not restarted\n", out)
 
     def test_new_session_under_the_same_remote_control(self):
         self.bridge = {901: 700}
@@ -203,9 +308,9 @@ class RestartCmdTest(Base):
             self.bridge[904] = 700   # started by the same remote-control after the question
             self.now = self.ss + [session(4, state=state)]
             code, out, _ = self.cmd("--yes")
-            self.assertEqual(code, 1, state)
+            self.assertEqual(code, 0, state)   # skipped
             self.assertEqual(self.restarted(), [902], state)
-            self.assertIn("s1: s4 started under the same remote-control since: "
+            self.assertIn("skipped: s1: s4 started under the same remote-control since: "
                           "not restarted\nrestarted s2\n", out)
             self.run_.reset_mock()
             del self.bridge[904]

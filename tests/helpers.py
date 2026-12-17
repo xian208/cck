@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # Fixture sessions name tmux panes such as %0 that may exist on this machine:
 # t (go to pane) and R must never reach the real tmux server, so tmux looks
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fixtures as F
 
-from cck import cli, resolve, sources
+from cck import cli, remote, resolve, sources
 from cck import model as M
 
 NOT_FOUND = "No installed plugin, skill file, command file or bundled skill named"
@@ -182,6 +183,9 @@ class Base(unittest.TestCase):
         self.exe = self.fx.path(".local", "share", "claude", "versions", F.CC_VERSION)
         self.lk = self.fx.path(".claude", "plugins", "synced", F.SYNC_ID, "learning-kit")
         self.before = self.fx.snapshot()
+        # never the real tmux: an empty input box unless a test says otherwise
+        self.box = self.enterContext(mock.patch.object(
+            remote, "input_box", return_value=remote.BOX_EMPTY))
 
     def tearDown(self):
         self.assertEqual(self.before, self.fx.snapshot())   # read-only

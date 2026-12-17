@@ -405,7 +405,9 @@ class CliCleanTest(Base):
 
     # Every subcommand, run on the planted name: a new subcommand must be added here
     # (or to NOT_RUN with the reason), so its output is checked too.
-    NOT_RUN = ("context-start",)   # runs claude /context; its text is the cached numbers
+    # context-start runs claude /context (its text is the cached numbers); trigger runs
+    # systemctl (test_trigger checks its output is cleaned, with a fake systemctl)
+    NOT_RUN = ("context-start", "trigger")
 
     def argvs(self):
         d = ("--dir", self.server)

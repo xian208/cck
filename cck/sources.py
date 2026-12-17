@@ -1028,8 +1028,14 @@ def iso_ms(ms):
     return t.strftime(_ISO)
 
 
+def installed_plugins_path():
+    """installed_plugins.json: Claude Code rewrites it when a plugin is installed or
+    updated (cck trigger watches it)."""
+    return os.path.join(claude_dir(), "plugins", "installed_plugins.json")
+
+
 def _installed_json(read=read_json):
-    return read(os.path.join(claude_dir(), "plugins", "installed_plugins.json"))
+    return read(installed_plugins_path())
 
 
 def installed_records():
@@ -1843,6 +1849,103 @@ def _scan_reload(path):
                     and _iso_seconds(ts) is not None:
                 before, when = when, ts
     return when
+
+
+_SCHEDULE_TOOLS = ("ScheduleWakeup", "CronCreate", "CronDelete")
+_SCHEDULE_BYTES = tuple(('"%s"' % n).encode() for n in _SCHEDULE_TOOLS) + (
+    b'"tool_result"', b'"queued_command"', b'"role":"user","content":"')
+_JOB_ID = re.compile(r"\bjob ([0-9A-Za-z_-]{4,})")
+
+
+def _block_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def _scan_schedules(path):
+    """[(kind, epoch s, data)]: "use" (name, input, id) of a schedule tool, "result"
+    (tool_use_id, text), "text" (a later prompt's text, to see a one-shot job fire)."""
+    out = []
+    with _open_transcript(path) as f:
+        for line in f:
+            if not any(b in line for b in _SCHEDULE_BYTES):
+                continue
+            rec = _loads(line)
+            if not rec or rec.get("isSidechain") is True:
+                continue
+            ts = _iso_seconds(rec.get("timestamp"))
+            if ts is None:
+                continue
+            att = rec.get("attachment")
+            if isinstance(att, dict) and att.get("type") == "queued_command":
+                out.append(("text", ts, str(att.get("prompt") or "")))
+            msg = rec.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if rec.get("type") == "user" and isinstance(content, str):
+                out.append(("text", ts, content))
+            for b in content if isinstance(content, list) else ():
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use" and b.get("name") in _SCHEDULE_TOOLS:
+                    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    out.append(("use", ts, (b["name"], inp, b.get("id"))))
+                elif b.get("type") == "tool_result":
+                    out.append(("result", ts, (b.get("tool_use_id"),
+                                               _block_text(b.get("content")))))
+                elif rec.get("type") == "user" and b.get("type") == "text":
+                    out.append(("text", ts, str(b.get("text") or "")))
+    return out
+
+
+def pending_schedules(transcript_path, since_s, now_s=None):
+    """What would wake the session after since_s (its process start) and is not done:
+    ["a /loop wakeup at 07:38", "session cron job 7633c3ea"], [] when none, UNKNOWN when
+    the transcript cannot be read. A /loop wakeup is pending until its time (plus a
+    minute) unless a later one stops the loop; a session-only cron job (CronCreate whose
+    result says Session-only, or whose result is missing) until CronDelete names it, a
+    one-shot one also until its prompt comes back. Jobs written to disk outlive a restart
+    and do not count. Claude Code shows none of this in its status (it stays idle)."""
+    recs = _memo_by_stat("schedules", transcript_path, _scan_schedules, UNKNOWN)
+    if recs is UNKNOWN:
+        return UNKNOWN
+    now_s = time.time() if now_s is None else now_s
+    results = {d[0]: d[1] for k, _, d in recs if k == "result"}
+    wake, jobs = None, {}
+    for kind, ts, d in recs:
+        if ts < since_s:
+            continue
+        if kind == "text":
+            for key, job in list(jobs.items()):
+                if not job["recurring"] and job["prompt"] and job["prompt"] in d:
+                    del jobs[key]
+            continue
+        if kind != "use":
+            continue
+        name, inp, uid = d
+        text = results.get(uid, "")
+        if name == "ScheduleWakeup":
+            delay = inp.get("delaySeconds")
+            wake = None if inp.get("stop") is True or not isinstance(
+                delay, (int, float)) else ts + min(max(delay, 60), 3600)
+        elif name == "CronCreate":
+            if text and "session-only" not in text.lower():
+                continue   # written to disk: it outlives a restart
+            m = _JOB_ID.search(text)
+            jobs[m.group(1) if m else "?%s" % uid] = {
+                "ts": ts, "recurring": inp.get("recurring") is not False,
+                "prompt": inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""}
+        elif name == "CronDelete" and "cancel" in text.lower():
+            jobs.pop(str(inp.get("id")), None)
+    out = []
+    if wake is not None and wake + 60 > now_s:
+        out.append("a /loop wakeup at %s" % time.strftime("%H:%M", time.localtime(wake)))
+    out += ["session cron job %s" % (k if not k.startswith("?") else "(id unknown)")
+            for k in jobs]
+    return out
 
 
 def last_plugin_reload(transcript_path):

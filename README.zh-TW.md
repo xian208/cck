@@ -78,6 +78,7 @@ cck
 ```
 cck restart                    # 和 A 一樣：重開所有空閒、標著 ! 的 session
 cck restart docs               # 只看名稱或資料夾含 docs 的 session
+cck restart --plugins-from my-marketplace   # 只因為這個 marketplace 的舊版 plugin 重啟
 cck skill off brainstorming    # 在這個資料夾關掉一個 skill
 cck skill on brainstorming     # 再打開
 cck mcp off github             # 在這個資料夾關掉一個 MCP server
@@ -85,9 +86,47 @@ cck mcp on github --yes        # 再打開，不問
 ```
 
 結束代碼：完成或沒事可做是 0；有東西失敗、改不了，或你回答 no 是 1；需要問你、但不在終端機
-執行時是 2（加 `--yes`）。plugin 裡的 skill 不能單獨關掉，要用 `claude plugin disable`
+執行時是 2（加 `--yes`）。`cck restart` 因為忙碌或會弄丟東西而跳過的 session 不算失敗（0）。plugin 裡的 skill 不能單獨關掉，要用 `claude plugin disable`
 關掉整個 plugin。不開畫面更新 plugin：`claude plugin marketplace update`、
 `claude plugin update <名稱>`，再 `cck restart`。
+
+### 從排程執行
+
+```
+cck restart --unattended --yes --plugins-from my-marketplace
+```
+
+`R`、`A` 和 `cck restart` 都不會重啟輸入框裡有還沒送出的文字的 claude。`--unattended` 另外會跳過：
+空閒不到 `--idle-minutes` 分鐘（預設 10）的 session、有 `/loop` 喚醒或只在這個 session 裡的
+cron 工作還沒執行的 session（Claude Code 把這種 session 顯示成空閒），以及讀不到輸入框的
+session（不在 tmux、開著對話框、pane 在複製模式）。背景 shell、subagent 還在跑，或在等權限
+確認、等你回答問題時，本來就算忙碌。每次重啟前都會再檢查一次，remote-control 底下的每個
+session 也一樣。remote-control 的 worktree 裡的 session 要等下次在 claude.ai 或 app 打開時
+才會回來，重啟時會列出是哪些。
+
+加上 `--wait` 就不跳過，而是繼續等：需要重啟的 session 忙碌中或被暫緩時，每分鐘再看一次，
+直到每個都重啟過一次；期間又有 plugin 更新，就再來一輪（結束前會再檢查一次有沒有更新）。
+狀態還不知道的 session（例如還沒收過訊息）只列出一次，不會為它繼續等。`--watch FILE` 讓
+FILE 的改動取代 `installed_plugins.json` 算作更新。同時只會有一個 `--wait` 在跑。
+
+### 每次 plugin 更新後自動執行
+
+```
+cck trigger install --plugins-from my-marketplace
+cck trigger status
+cck trigger remove
+```
+
+`install` 會寫兩個 systemd 使用者 unit：一個監看 Claude Code 的 `installed_plugins.json`，
+plugin 更新改寫它時，就用你給的選項執行 `cck restart --unattended --wait --yes`；每次登入時
+也會執行一次。`--watch FILE` 改監看另一個檔案，並把同樣的 `--watch` 傳給 `cck restart`。
+`--dry-run` 只顯示 unit 內容，不寫入，也不檢查 systemd。`status` 顯示它們有沒有啟用，以及記錄的
+最後幾行；`remove` 停止並刪除它們。兩者都不會動到不是 cck 寫的 unit。
+
+限制：只適用於有 systemd 使用者管理員的 Linux（其他系統請自己用排程執行 `cck restart`）。
+登出後也要執行，需要 linger；`install` 會試著開啟（加 `--no-linger` 就不會），`remove`
+則不改動它。remote-control session 在 claude.ai 或 app 裡打的草稿 cck 看不到，所以這種
+session 可能在草稿還沒送出時就被重啟。
 
 ## 它會改動什麼
 

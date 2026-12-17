@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -199,13 +200,48 @@ def bridge_of(pid):
     return None
 
 
-def _tmux(*args):
-    """tmux's output, or None when it fails."""
+def _tmux(*args, sock=None, env=None):
+    """tmux's output, or None when it fails. sock: the server's socket (else the one
+    the client's environment names); env: the environment for the tmux client (so tmux
+    resolves its default socket itself, checking its folder's owner and mode), and for
+    the server when a new-session starts one: in a systemd scope of its own when cck
+    runs as a systemd service, so it does not end with the service."""
+    cmd = ("tmux",) + (("-S", sock) if sock else ()) + args
+    if env is not None and args[:1] == ("new-session",) \
+            and os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        cmd = ("systemd-run", "--user", "--scope", "--quiet", "--collect") + cmd
+        env = dict({k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+                    if k in os.environ}, **env)   # systemd-run needs them
     try:
-        return subprocess.run(("tmux",) + args, check=True, capture_output=True, text=True,
+        return subprocess.run(cmd, check=True, capture_output=True, text=True, env=env,
                               timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _tmux_on(sock, *args, env=None):
+    """_tmux on server sock, or (env) the one environment env names; neither: the one
+    cck's environment names."""
+    kw = dict(({"sock": sock} if sock else {}), **({"env": env} if env is not None else {}))
+    return _tmux(*args, **kw)
+
+
+def socket_of(pid):
+    """The socket of the tmux server process pid runs under (its TMUX variable), or
+    None: a pane id (%4) means something only on its own server, and cck may run
+    without TMUX or TMUX_TMPDIR (as a systemd service). Only a socket this user owns:
+    another user's file named in TMUX is not used (cck then asks its own default
+    server, and _pane_shell's and input_box's ancestor checks refuse a pane that is
+    not pid's)."""
+    tmux = (_read_environ(pid) or {}).get("TMUX", "") if isinstance(pid, int) else ""
+    path = tmux.split(",", 1)[0]
+    if not path.startswith("/"):
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return path if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid() else None
 
 
 def detach_keys():
@@ -321,6 +357,79 @@ LAUNCH = ("import json,os,sys\n"
 
 # restart_plan's reasons after which the user can restart it by hand (manual_command):
 # it runs in a terminal of its own, not under something that would start it again
+_SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+_ESC = re.compile(r"\x1b(\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(\x07|\x1b\\)|.)")
+BOX_EMPTY, BOX_TEXT = "empty", "text"
+
+
+def _plain(line):
+    return _ESC.sub("", line)
+
+
+def _typed(line):
+    """line (with SGR codes) without its dim parts (a placeholder or a suggestion) and
+    without escape codes."""
+    out, dim, pos = [], False, 0
+    for m in _SGR.finditer(line):
+        if not dim:
+            out.append(line[pos:m.start()])
+        codes = m.group(1).split(";") if m.group(1) else ["0"]
+        i = 0
+        while i < len(codes):
+            c = codes[i]
+            if c in ("38", "48", "58") and i + 1 < len(codes):
+                # a colour: 5;n or 2;r;g;b follow (a 2 there is not dim)
+                i += {"5": 2, "2": 4}.get(codes[i + 1], 1)
+            elif c == "2":
+                dim = True
+            elif c in ("0", "22"):
+                dim = False
+            i += 1
+        pos = m.end()
+    if not dim:
+        out.append(line[pos:])
+    return _plain("".join(out))
+
+
+def parse_input_box(screen):
+    """BOX_EMPTY, BOX_TEXT (unsent text) or None (no input box seen) of a claude's
+    screen as tmux capture-pane -e shows it: the box is the lines between its last two
+    rules (lines of ─ only), the first starting with ❯; dim text in it is a placeholder
+    or a suggestion, not typed."""
+    lines = screen.split("\n")
+    rules = [i for i, ln in enumerate(lines)
+             if len(_plain(ln).strip()) >= 10 and set(_plain(ln).strip()) == {"─"}]
+    if len(rules) < 2 or rules[-1] - rules[-2] < 2:
+        return None
+    box = lines[rules[-2] + 1:rules[-1]]
+    first = _typed(box[0]).lstrip()
+    if not first.startswith("❯"):
+        return None
+    rest = [first[1:]] + [_typed(ln) for ln in box[1:]]
+    return BOX_TEXT if any(x.strip() for x in rest) else BOX_EMPTY
+
+
+def input_box(tmux, pid=None):
+    """BOX_EMPTY, BOX_TEXT or None (cannot be read: no tmux pane, the pane is in copy
+    mode, or no claude input box on its screen, e.g. a dialog) of the claude (pid) in
+    tmux pane tmux ("0:@0.%0"). With pid, also None unless the pane's shell is one
+    of pid's nearest ancestors (its parent, or cck claude's): a pane id means something
+    only on its own server, and cck may ask another server that has a pane of that id
+    (no socket known for pid)."""
+    if not isinstance(tmux, str) or "%" not in tmux:
+        return None
+    pane, sock = "%" + tmux.rsplit("%", 1)[1], socket_of(pid)
+    info = (_tmux_on(sock, "display-message", "-p", "-t", pane,
+                     "#{pane_in_mode} #{pane_pid}") or "").split()
+    if len(info) != 2 or info[0] != "0":
+        return None
+    if pid is not None and not (isinstance(pid, int) and info[1].isdigit()
+                                and int(info[1]) in _ancestors(pid)):
+        return None
+    screen = _tmux_on(sock, "capture-pane", "-p", "-e", "-t", pane)
+    return parse_input_box(screen) if screen else None
+
+
 NOT_IN_TMUX = "it does not run in tmux or under cck claude"
 NO_TMUX_TO_MOVE = ("its remote-control does not run in tmux, and tmux is not installed to "
                    "move it there")
@@ -348,14 +457,27 @@ def restart_plan(pid, tmux, session_id=None):
     if not argv or cwd is None:
         return "its remote-control cannot be read"
     return {"pid": bridge["pid"], "argv": argv, "cwd": cwd, "pane": pane, "shell": shell,
-            "kind": "bridge", "via": "tmux"}
+            "kind": "bridge", "via": "tmux", "socket": socket_of(bridge["pid"])}
+
+
+def _ancestors(pid, depth=BRIDGE_DEPTH):
+    """pid's parent, its parent, ... (at most depth, none past pid 1)."""
+    out, p = [], pid
+    for _ in range(depth):
+        p = _stat_field(p, 4)
+        if not p:
+            break
+        out.append(p)
+        if p <= 1:
+            break
+    return out
 
 
 def _pane_shell(tmux, pid):
     """(pane "%4" of tmux "0:@3.%4", the pid of its shell when that is pid's parent,
     else None)."""
     pane = "%" + tmux.rsplit("%", 1)[1]
-    shell = _tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    shell = _tmux_on(socket_of(pid), "display-message", "-p", "-t", pane, "#{pane_pid}")
     if not shell or not shell.isdigit() or _stat_field(pid, 4) != int(shell):
         return pane, None
     return pane, int(shell)
@@ -497,7 +619,7 @@ def _claude_plan(pid, tmux, session_id):
     if shell is None:
         return "it is not the command typed into tmux pane %s" % pane
     return {"pid": pid, "argv": argv, "cwd": cwd, "pane": pane, "shell": shell,
-            "kind": "claude", "via": "tmux"}
+            "kind": "claude", "via": "tmux", "socket": socket_of(pid)}
 
 
 def _state(pid):
@@ -564,7 +686,7 @@ def _restart_in_pane(plan, wait):
 
     def press():
         for k in range(presses):
-            if _tmux("send-keys", "-t", plan["pane"], "C-c") is None:
+            if _tmux_on(plan.get("socket"), "send-keys", "-t", plan["pane"], "C-c") is None:
                 return "tmux could not send Ctrl-C to pane %s" % plan["pane"]
             if k + 1 < presses:
                 time.sleep(0.3)
@@ -579,8 +701,9 @@ def _type_command(plan, what):
     cmd = " ".join(shlex.quote(a) for a in plan["argv"])
     if here != plan["cwd"]:
         cmd = "cd %s && %s" % (shlex.quote(plan["cwd"]), cmd)
-    if _tmux("send-keys", "-t", plan["pane"], "-l", cmd) is None \
-            or _tmux("send-keys", "-t", plan["pane"], "Enter") is None:
+    sock, env = plan.get("socket"), plan.get("tmux_env")
+    if _tmux_on(sock, "send-keys", "-t", plan["pane"], "-l", cmd, env=env) is None \
+            or _tmux_on(sock, "send-keys", "-t", plan["pane"], "Enter", env=env) is None:
         return "%s stopped, but tmux could not start it again: run %s" % (what, cmd)
     return None
 
@@ -684,6 +807,10 @@ def _private_dir():
     return d
 
 
+# spaces, not tabs: tmux prints a tab as _ when its environment has no UTF-8 locale
+NEW_SESSION_FORMAT = "#{pane_id} #{pane_pid} #{session_name}"
+
+
 def _restart_moved(plan, wait):
     """Make a tmux session whose shell has the remote-control's environment and folder,
     then Ctrl-C the remote-control (its process group, as a typed Ctrl-C) and type its
@@ -697,26 +824,31 @@ def _restart_moved(plan, wait):
         launch = _write_private({"env": env, "cwd": plan["cwd"]})
     except OSError as e:
         return "cck could not save its environment (%s); nothing done" % e.strerror
+    # every tmux call with the remote-control's environment (TMUX gone, TMUX_TMPDIR
+    # kept): tmux picks the server its own shell would, checking that socket folder's
+    # owner and mode itself, and a server this starts gets that environment (not that
+    # of cck, e.g. a systemd service's)
     name = plan.get("session")
-    if not name or _tmux("has-session", "-t", "=" + name) is not None:
+    if not name or _tmux("has-session", "-t", "=" + name, env=env) is not None:
         name = None   # taken: tmux picks one
-    out = _tmux("new-session", "-d", "-P", "-F", "#{session_name}\t#{pane_id}\t#{pane_pid}",
+    out = _tmux("new-session", "-d", "-P", "-F", NEW_SESSION_FORMAT,
                 "-c", plan["cwd"], *(("-s", name) if name else ()),
                 # -I: the pane starts in the remote-control's folder, whose json.py
                 # (or os.py) must not be imported by the launcher
-                sys.executable, "-I", "-c", LAUNCH, launch)
-    parts = (out or "").split("\t")
-    if len(parts) != 3 or not parts[2].isdigit():
+                sys.executable, "-I", "-c", LAUNCH, launch, env=env)
+    parts = (out or "").split(" ", 2)
+    if len(parts) != 3 or not parts[1].isdigit():
         _unlink(launch)
         return "tmux could not start a session for it; nothing done"
-    session, pane, shell = parts[0], parts[1], int(parts[2])
+    pane, shell, session = parts[0], int(parts[1]), parts[2]
     err = _stop(pid, lambda: _killpg(pid), wait, wait + 1, "remote-control")
     if err:
-        _tmux("kill-session", "-t", "=" + session)
+        _tmux("kill-session", "-t", "=" + session, env=env)
         _unlink(launch)
         return err
     plan["session"] = session
-    err = _type_command(dict(plan, pane=pane, shell=shell), "remote-control")
+    err = _type_command(dict(plan, pane=pane, shell=shell, socket=None, tmux_env=env),
+                        "remote-control")
     if err:
         return err + " (in tmux session %s)" % session
     if plan.get("tty"):

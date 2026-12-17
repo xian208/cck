@@ -15,8 +15,10 @@ from . import (
     remote,
     resolve,
     restartcmd,
+    restarts,
     sources,
     switchcmd,
+    trigger,
     tui,
     wrap,
 )
@@ -1027,7 +1029,50 @@ def build_parser():
                    "after y",
         (("query",), dict(nargs="*",
                           help="only sessions whose name, folder or id has all these words")),
+        (("--plugins-from",), dict(action="append", metavar="MARKETPLACE",
+                                   help="count only plugins of this marketplace that a "
+                                        "session runs an old copy of (repeatable)")),
+        (("--unattended",), dict(action="store_true",
+                                 help="for a timer or script: also skip sessions idle "
+                                      "for less than --idle-minutes, with a /loop "
+                                      "wakeup or session cron job to come, or whose "
+                                      "input box cannot be read")),
+        (("--idle-minutes",), dict(type=int, default=restarts.IDLE_MINUTES, metavar="N",
+                                   help="with --unattended: idle at least N minutes "
+                                        "(default %d)" % restarts.IDLE_MINUTES)),
+        (("--wait",), dict(action="store_true",
+                           help="with --yes: keep looking every %d s until every session "
+                                "that needs a restart is restarted, also after a plugin "
+                                "update that comes meanwhile; one run at a time"
+                                % restartcmd.WAIT_EVERY)),
+        (("--watch",), dict(default=None, metavar="FILE",
+                            help="with --wait: the file whose change counts as a plugin "
+                                 "update and starts the list over (default: Claude "
+                                 "Code's installed_plugins.json)")),
         *change, dirs=False)
+    tr = sub.add_parser("trigger", help=(
+        "a systemd user unit that runs cck restart --unattended --wait --yes after each "
+        "plugin update (Linux): install, remove, status"))
+    tr.add_argument("action", choices=("install", "remove", "status"))
+    tr.add_argument("query", nargs="*",
+                    help="install: only sessions whose name, folder or id has all these "
+                         "words (put -- before them)")
+    tr.add_argument("--name", default=trigger.NAME,
+                    help="unit name (default %s)" % trigger.NAME)
+    tr.add_argument("--plugins-from", action="append", metavar="MARKETPLACE",
+                    help="install: restart only for plugins of this marketplace "
+                         "(repeatable)")
+    tr.add_argument("--idle-minutes", type=int, default=restarts.IDLE_MINUTES, metavar="N",
+                    help="install: restart sessions idle at least N minutes (default %d)"
+                         % restarts.IDLE_MINUTES)
+    tr.add_argument("--watch", default=None, metavar="FILE",
+                    help="install: the file whose change starts it (default: Claude "
+                         "Code's installed_plugins.json)")
+    tr.add_argument("--no-linger", action="store_true",
+                    help="install: do not turn on linger (then it runs only while you "
+                         "are logged in)")
+    tr.add_argument("--dry-run", action="store_true",
+                    help="install, remove: only show what would be done")
     sub.add_parser("claude", add_help=False, help=(
         "claude [its options...]: run claude here so that cck can restart it (R, A, "
         "cck restart) without tmux, in this terminal with --resume; "
@@ -1054,7 +1099,7 @@ COMMANDS = {"restart": restartcmd.main, "skill": switchcmd.skill_main, "overview
             "hooks": cmd_hooks, "mcp": cmd_mcp, "disk": cmd_disk,
             "context": cmd_context, "context-start": cmd_context_start,
             "tokens": cmd_tokens, "inventory": cmd_inventory, "remote": cmd_remote,
-            "profile": cmd_profile}
+            "profile": cmd_profile, "trigger": trigger.main}
 
 
 class CleanWriter:

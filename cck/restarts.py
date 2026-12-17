@@ -1,10 +1,35 @@
 """Which sessions a restart would change and restarting them: the TUI's A and R and
 cck restart share these."""
 
-from . import remote, resolve
+import os
+import time
+
+from . import remote, resolve, sources
 from . import tui as _tui  # text helpers only, looked up at call time
 from .model import DIFF_ADD, DIFF_REMOVE, UNKNOWN
 from .sources import _plural
+
+IDLE_MINUTES = 10   # --unattended: idle at least this long
+
+
+class Rules:
+    """What counts and what holds a restart back. only: marketplaces; only their
+    plugins on an old copy count as reasons (None: every reason). unattended: also hold
+    back a session idle for less than idle_minutes, with a /loop wakeup or session cron
+    job to come, or whose input box cannot be read. Unsent text in an input box always
+    holds it back."""
+
+    def __init__(self, only=None, unattended=False, idle_minutes=IDLE_MINUTES):
+        self.only = tuple(only) if only else None
+        self.unattended = unattended
+        self.idle_minutes = idle_minutes
+
+
+DEFAULT = Rules()
+
+
+class Skip(str):
+    """Why a plan was not run at the last check (not a failure: a timer runs again)."""
 
 
 def _list(sessions):
@@ -25,11 +50,22 @@ def _state(s):
     return one(_tui.unk(s.state) or s.state)
 
 
-def reasons(s, loading=False):
+def _marketplace(pid):
+    return pid.rpartition("@")[2] if isinstance(pid, str) and "@" in pid else None
+
+
+def reasons(s, loading=False, only=None):
     """Why session s needs a restart ('adds 2 skills', 'lean-dev-flow 1.20.1 → 1.23.0',
     '2.1.346 → 2.1.347'): [] when
     it does not, None while its skill diff is still being made (loading: the
-    details are not ready yet, as the ! marks)."""
+    details are not ready yet, as the ! marks). only (marketplaces): only their
+    plugins on an old copy count."""
+    if only:
+        if loading:
+            return None
+        return [t for t, pid in zip(getattr(s, "plugin_restart", None) or [],
+                                    getattr(s, "plugin_restart_ids", None) or [])
+                if _marketplace(pid) in only]
     p = UNKNOWN if loading else s.pending
     out = []
     if isinstance(p, dict):
@@ -48,9 +84,47 @@ def reasons(s, loading=False):
     return out
 
 
-def needed(sessions, loading=False):
-    """The sessions a restart would change (the ! ones)."""
-    return [x for x in _list(sessions) if reasons(x, loading)]
+def needed(sessions, loading=False, only=None):
+    """The sessions a restart would change (the ! ones; only: see reasons)."""
+    return [x for x in _list(sessions) if reasons(x, loading, only)]
+
+
+def hold(x, rules=DEFAULT, now=None):
+    """Why restarting session x now could lose work (Rules), or None."""
+    if not isinstance(x.pid, int) or remote.bridge_of(x.pid) is None:
+        # its own input box: a remote-control session's is in the claude.ai client
+        box = remote.input_box(x.tmux, x.pid)
+        if box == remote.BOX_TEXT:
+            return "unsent text in its input box"
+        if box is None and rules.unattended:
+            return "its input box cannot be read"
+    if not rules.unattended:
+        return None
+    now = time.time() if now is None else now
+    since = x.state_since_ms
+    if not sources._is_int(since):
+        return "how long it has been idle is unknown"
+    idle = now - since / 1000.0
+    if idle < rules.idle_minutes * 60:
+        return "idle %d min, less than %d" % (max(idle, 0) // 60, rules.idle_minutes)
+    if not x.transcript:
+        return "its transcript cannot be read"
+    start = x.started_at_ms / 1000.0 if sources._is_int(x.started_at_ms) else 0
+    todo = sources.pending_schedules(x.transcript, start, now)
+    if todo is UNKNOWN:
+        return "its transcript cannot be read"
+    if todo:
+        return "has " + ", ".join(todo)
+    return None
+
+
+def _later(plan, under):
+    """The sessions of a remote-control's worktrees: after its restart they come back
+    only when next opened (its own folder's session reconnects at once)."""
+    if plan.get("kind") != "bridge" or not plan.get("cwd"):
+        return []
+    home = os.path.realpath(plan["cwd"])
+    return [x for x in under if x.cwd and os.path.realpath(x.cwd) != home]
 
 
 def group(s, sessions):
@@ -113,18 +187,21 @@ def entry(plan, under):
     """A plan for run(): names, and the conversations to find idle again at y."""
     return dict(plan, names=", ".join(name(x) for x in under),
                 sids=[x.session_id for x in under],
-                pids={x.session_id: x.pid for x in under})
+                pids={x.session_id: x.pid for x in under},
+                later=[name(x) for x in _later(plan, under)])
 
 
-def plan_all(sessions, loading=False, wanted=None):
+def plan_all(sessions, loading=False, wanted=None, rules=DEFAULT):
     """What A (or cck restart) would do: {"plans": entries for run(), "rows": (name,
     reasons, None or the name of the session it comes along with: listed only as under
     the same remote-control), "busy", "cannot": "name (why)" skipped, "checking": names not
-    known yet, "need": how many sessions need it}. wanted(s): only these count
-    (the sessions under the same remote-control still come along)."""
+    known yet, "need": how many sessions need it, "held": "name (why)" held back by
+    rules (hold)}. wanted(s): only these count (the sessions under the same
+    remote-control still come along)."""
     sessions = _list(sessions)
-    need = [x for x in needed(sessions, loading) if wanted is None or wanted(x)]
-    plans, rows, busy, cannot, manuals, seen = [], [], [], [], [], set()
+    only = rules.only
+    need = [x for x in needed(sessions, loading, only) if wanted is None or wanted(x)]
+    plans, rows, busy, cannot, manuals, held, seen = [], [], [], [], [], [], set()
     for s in need:
         if id(s) in seen:
             continue
@@ -141,16 +218,21 @@ def plan_all(sessions, loading=False, wanted=None):
         if b:
             busy += b
             continue
+        h = ["%s (%s)" % (name(x), one(w)) for x, w in ((x, hold(x, rules)) for x in under)
+             if w]
+        if h:
+            held += h
+            continue
         for x in under:
-            why = reasons(x, loading)
+            why = reasons(x, loading, only)
             rows.append((name(x), one(" · ".join(why)), None) if why else
                         (name(x), "", name(s)))
         plans.append(entry(plan, under))
     checking = [name(x) for x in sessions
                 if id(x) not in seen and (wanted is None or wanted(x))
-                and reasons(x, loading) is None]
+                and reasons(x, loading, only) is None]
     return {"plans": plans, "rows": rows, "busy": busy, "cannot": cannot,
-            "manual": manuals, "checking": checking, "need": len(need)}
+            "manual": manuals, "checking": checking, "need": len(need), "held": held}
 
 
 def lines(p, again="pressing A again later"):
@@ -163,6 +245,9 @@ def lines(p, again="pressing A again later"):
                     "  + %s (same remote-control)" % a)
             for a, why, _ in rows]
     out.append("")
+    later = [n for pl in p["plans"] for n in pl.get("later") or []]
+    if later:
+        out += _tui.wrap(LATER_TEXT % ", ".join(later), 70) + [""]
     moves = [move_line(pl) for pl in p["plans"] if pl.get("via") == "move"]
     for m in moves:
         out += _tui.wrap(m, 70)
@@ -207,17 +292,28 @@ def how_lines(pl):
     return _tui.wrap(text, 70)
 
 
+LATER_TEXT = ("Back only when next opened (in claude.ai or the app), as the sessions of "
+              "a remote-control's worktrees are: %s")
+
+
 def done_words(pl):
-    """'myapp' or 'myapp (now in tmux session cck-myapp)' after plan pl restarted."""
+    """'myapp' or 'myapp (now in tmux session cck-myapp)' after plan pl restarted, and
+    which of its sessions come back only when next opened."""
+    out = pl["names"]
     if pl.get("via") == "move":
-        return "%s (now in tmux session %s)" % (pl["names"], one(pl["session"]))
-    return pl["names"]
+        out = "%s (now in tmux session %s)" % (out, one(pl["session"]))
+    if pl.get("later"):
+        out += " (back when next opened: %s)" % ", ".join(pl["later"])
+    return out
 
 
 def skipped_lines(p):
     out = []
     if p["busy"]:
         out += _tui.wrap("Skipped, busy: " + ", ".join(p["busy"]), 70)
+    if p.get("held"):
+        out += _tui.wrap("Skipped, would lose work or not idle long enough: "
+                         + ", ".join(p["held"]), 70)
     if p["cannot"]:
         out += _tui.wrap("Skipped, cannot restart: " + ", ".join(p["cannot"]), 70)
     out += manual_lines(p.get("manual"))
@@ -233,38 +329,43 @@ def members(pl, sessions):
                 remote.bridge_of(x.pid) or {}).get("pid") == pl["pid"])]
 
 
-def why_not(pl, sessions):
-    """Why plan pl must not run now (a whole line naming the session), or None:
-    sessions are the ones read just before it."""
+def why_not(pl, sessions, rules=DEFAULT):
+    """Why plan pl must not run now (a whole line naming the session; a Skip unless
+    the sessions cannot be read), or None: sessions are the ones read just before it."""
     if not isinstance(sessions, list):
         return "%s: the sessions cannot be read again: not restarted" % pl["names"]
     now = members(pl, sessions)
     have = {x.session_id for x in now}
     gone = [i for i in pl["sids"] if i not in have]
     if gone:
-        return "%s: no longer running: not restarted" % pl["names"]
+        return Skip("%s: no longer running: not restarted" % pl["names"])
     pids = pl.get("pids") or {}
     again = [x for x in now if x.session_id in pids and x.pid != pids[x.session_id]]
     if again:   # another run (A, or a second cck restart) restarted it: a new process
-        return "%s was restarted meanwhile: not restarted again" % name(again[0])
+        return Skip("%s was restarted meanwhile: not restarted again" % name(again[0]))
     new = [x for x in now if x.session_id not in pl["sids"]]
     if new:
-        return "%s: %s started under the same remote-control since: not restarted" % (
-            pl["names"], ", ".join(name(x) for x in new))
+        return Skip("%s: %s started under the same remote-control since: not restarted" % (
+            pl["names"], ", ".join(name(x) for x in new)))
     busy = [x for x in now if x.state != "idle"]
     if busy:
-        return "%s is %s now: not restarted" % (name(busy[0]), _state(busy[0]))
+        return Skip("%s is %s now: not restarted" % (name(busy[0]), _state(busy[0])))
+    for x in now:
+        w = hold(x, rules)
+        if w:
+            return Skip("%s: %s now: not restarted" % (name(x), one(w)))
     return None
 
 
-def run(plans, fresh):
+def run(plans, fresh, rules=DEFAULT):
     """y: restart each plan, one after another, each only if fresh() (the sessions
-    read again just before it) still has all of its sessions, all idle, and no other
-    under its remote-control. [(plan, None or what went wrong: a whole line naming the
-    sessions)], in order."""
+    read again just before it) still has all of its sessions, all idle, none held back
+    (hold, with rules), and no other under its remote-control. [(plan, None or what
+    went wrong: a whole line naming the sessions; a Skip when a check held it back)],
+    in order."""
     out = []
     for pl in plans:
-        no = why_not(pl, fresh())
+        no = why_not(pl, fresh(), rules)
         if no:
             out.append((pl, no))
             continue

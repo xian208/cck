@@ -130,7 +130,9 @@ iso_ms(ms) -> str | UNKNOWN
 iso_time(iso) -> datetime | None    # aware (UTC when no zone)
 invoked_skills(transcript_path) -> set[str] | UNKNOWN   # names only
 transcript_titles(transcript_path) -> dict  # custom / agent / ai title
-last_plugin_reload(transcript_path) -> str | None
+last_plugin_reload(transcript_path) -> str | None   # a refused one does not count
+pending_schedules(transcript_path, since_s, now_s=None) -> list[str] | UNKNOWN
+    # /loop wakeups and session-only cron jobs still to come (Claude Code shows idle)
 plugin_agents(install_path); user_agents(); project_agents(dir) -> list[str] | UNKNOWN
 loaded_agents(transcript_path) -> (set[str] | UNKNOWN, set[str])
 recorded_cwd(transcript_dir) -> str | None
@@ -151,6 +153,7 @@ bundled_evidence(exe, entries) -> dict[str, str | None] | UNKNOWN
 bundled_evidence_pairs(exe, pairs) -> dict[str, str | None] | UNKNOWN
 bundled_elsewhere(names, exe=None) -> dict[str, tuple]   # other versions' cache
 installed_records() -> dict[str, dict] | UNKNOWN
+installed_plugins_path() -> str        # Claude Code rewrites it on a plugin update
 marketplaces() -> dict[str, MarketplaceInfo] | UNKNOWN
 plugin_json_version(dir) -> str | None | UNKNOWN
 
@@ -231,6 +234,15 @@ to_json(obj) -> object                 # model.to_jsonable
 cck/disk.py: DiskItem, items(), item_size, sort_items, total, fmt_size, note_text,
 plan_delete, delete(item_id) (write exception 3), unsafe_reason, memory_files.
 cck/cli.py: main(argv=None) -> int; cck/tui.py: run(start_dir) -> int.
+cck/remote.py: input_box(tmux, pid=None) / parse_input_box(screen) -> BOX_EMPTY | BOX_TEXT
+| None; socket_of(pid) -> str | None (its tmux server's socket, if this user owns it).
+cck/restarts.py: Rules(only, unattended, idle_minutes); reasons, needed, hold, plan_all,
+run (a Skip result: held back at the last check, not a failure).
+cck/restartcmd.py: main(args, out, err=None, inp=None) -> int; wait(query, rules, out,
+sleep=time.sleep) -> int (cck restart --wait: one run at a time, flock in cache_dir()).
+cck/trigger.py: main(args, out, err=None, run=_run) -> int (cck trigger install|remove|
+status: systemd user units in $XDG_CONFIG_HOME/systemd/user, first line MARK; never
+overwrites or deletes a unit without it; remove leaves linger alone).
 """
 
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -518,6 +530,7 @@ class Session:
     proc_start: Any = NA
     started_at_ms: Any = UNKNOWN
     updated_at_ms: Any = UNKNOWN
+    state_since_ms: Any = UNKNOWN  # statusUpdatedAt: when its status last changed
     transcript: Optional[str] = None
     pending: Any = UNKNOWN         # {"+": n, "-": n, "?": n}
     pending_agents: Any = None     # the agents among pending
@@ -525,6 +538,7 @@ class Session:
     mcp_restart: list = field(default_factory=list)   # MCP servers off here but loaded
     plugin_restart: list = field(default_factory=list)  # "name 1.2.0 → 1.3.0": a restart
                                    # loads the installed copy (resolve.plugin_loads)
+    plugin_restart_ids: list = field(default_factory=list)  # the plugin id of each
     relisting: bool = False        # restarted after its last skill list: the new one comes
                                    # with its next message (pending is UNKNOWN until then)
     label: Optional[str] = None    # unique display name (resolve.label_sessions)

@@ -164,11 +164,12 @@ class MovePlanTest(FakeProc):
             self.write_proc(900, 1, ["claude", "remote-control"], tty=0)
             self.assertNotIn(self.plan(), remote.BY_HAND)
 
-    def run_move(self, new_session_out="cck-a-b\t%9\t1234", stops=True):
-        calls = []
+    def run_move(self, new_session_out="%9 1234 cck-a-b", stops=True):
+        calls, self.tmux_kw = [], []
 
-        def tmux(*a):
+        def tmux(*a, **k):
             calls.append(a)
+            self.tmux_kw.append(k)
             if a[0] == "has-session":
                 return None
             if a[0] == "new-session":
@@ -229,6 +230,26 @@ class MovePlanTest(FakeProc):
         self.assertIn(("kill-session", "-t", "=cck-a-b"), calls)
         self.assertFalse(os.path.exists(self.launch))
         self.assertNotIn("send-keys", [c[0] for c in calls])
+
+    def test_every_tmux_call_has_the_remote_control_environment(self):
+        # tmux finds the server the remote-control's shell would (its TMUX_TMPDIR), and
+        # resolves the socket itself: no -S path built by cck
+        self.gone(900)
+        self.write_proc(900, 500, ["claude", "remote-control", "--name", "a b"],
+                        env={"PATH": "/bin", "TMUX_TMPDIR": "/run/t", "TMUX": "/x,1,0"})
+        err, calls, _ = self.run_move()
+        self.assertIsNone(err)
+        want = {"env": {"PATH": "/bin", "TMUX_TMPDIR": "/run/t"}}
+        tmux = [(c[0], k) for c, k in zip([c for c in calls if c[0] != "killpg"],
+                                          self.tmux_kw)]
+        self.assertEqual([c for c, _ in tmux],
+                         ["has-session", "new-session", "send-keys", "send-keys"])
+        self.assertEqual([k for _, k in tmux], [want] * 4)
+
+    def test_kill_session_has_the_remote_control_environment(self):
+        _, calls, _ = self.run_move(stops=False)
+        i = [c[0] for c in calls if c[0] != "killpg"].index("kill-session")
+        self.assertEqual(self.tmux_kw[i], {"env": {"PATH": "/bin", "SECRET": "s3cr3t-Value"}})
 
     def test_launcher_runs_isolated(self):
         _, calls, _ = self.run_move()
