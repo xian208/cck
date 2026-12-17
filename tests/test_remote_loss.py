@@ -102,6 +102,33 @@ class SavedTest(LossBase):
             self.assertIn("save 9.1k", text, name)
             self.assertNotIn("11.2k", text, name)
 
+    def test_forms_shorter_and_shorter(self):
+        _, u, srv, places = self.places()
+        self.assertEqual(inventory._remote_headline(mock.Mock(usage=u)), (
+            "13.7k from remote-control; denying 3 tools not pre-approved could save 9.1k (p)",
+            True, ["p denies 3 tools: saves 9.1k", "p saves 9.1k"]))
+        self.assertEqual(resolve.deny_forms({"a": 5})[:2], [
+            "denying 1 tool not pre-approved could save 5 (p)", "p denies 1 tool: saves 5"])
+        self.assertEqual(tui._remote_row_loss(srv), ["denied, a session loses: scheduled tasks",
+                                                     "loses: scheduled tasks"])
+        srv.children.append(resolve._remote_tool("send_later", at_start=1,
+                                                 state="not pre-approved"))
+        self.assertEqual(tui._remote_row_loss(srv), [
+            "denied, a session loses: scheduled tasks, messages to itself later",
+            "loses: scheduled tasks, messages to itself later", "loses: scheduled tasks +1 more"])
+        self.assertIn("! With this deny, a session started here:", places["cck remote"])
+        self.assertIn("(create_trigger)", places["cck remote"])
+        page = " ".join(tui.remote_help_lines())
+        for t in remote.KEEP:
+            self.assertIn(t, page)
+
+    def test_set_apart_fits_the_width(self):
+        text = ["  - " + "word " * 40]
+        for w in (40, 41, 42, 43, 44):
+            lines = tui.set_apart(text, w)
+            self.assertTrue(all(x.startswith("! ") for x in lines))
+            self.assertLessEqual(max(map(tui.dwidth, lines)), w)
+
     def test_kept_tools_named_with_why_and_tokens(self):
         entry, _, srv, places = self.places()
         kept = resolve.kept_text(entry)
@@ -178,6 +205,10 @@ class OnlyKeptTest(LossBase):
         headline, warn, forms = inventory._remote_headline(app.inventory()[0])
         self.assertIn("nothing to deny", headline)
         self.assertFalse(warn)
+        u = app.inventory()[0].usage
+        panel = tui.remote_panel(u, u.remote["session"], self.cwd, None, 110)
+        self.assertIn("nothing to deny", panel[1][0])
+        self.assertIsNone(panel[1][1])
         self.select(app, SERVER)
         texts = [headline, app.detail_text(110)] + forms
         app.handle_key("p")
@@ -220,6 +251,17 @@ class ProfileTest(LossBase):
         self.assertIn("Better kept, so not denied: add_repo", text)
         self.assertNotIn(PREFIX + "add_repo", flat(lines))
         app.handle_key("n")
+
+    def test_cli_suggest_reads_the_last_measurement(self):
+        remote._save(self.cwd, {"key": "a", "tools": {"create_trigger": 1}})
+        run(["profile", "suggest", "--dir", self.cwd])
+        self.assertNotIn("Better kept", self.err.getvalue())
+        remote._save(self.cwd, {"key": "b", "tools": {"create_trigger": 1, "add_repo": 7}})
+        run(["profile", "suggest", "--dir", self.cwd])
+        self.assertIn("so not denied: add_repo (7 tokens)", self.err.getvalue())
+        remote._save(self.cwd, {"key": "c", "tools": {"register_repo_root": 1}})
+        self.assertIn("register_repo_root (1 tokens)", " ".join(
+            run(["profile", "suggest", "--dir", self.cwd])[1].split()))
 
     def test_p_on_artifacts_names_no_tool_of_the_server(self):
         app = self.app()
@@ -445,7 +487,8 @@ class LaterTest(LossBase):
         self.turn_off(self.server)
         (text, cmd), = self.lines()
         self.assertIn("turned off in ", text)
-        self.assertIn("other repositories", text)
+        for few, _ in remote.LOSES.values():
+            self.assertIn(few, text)
         self.assertEqual(shlex.split(cmd), ["cck", "mcp", "on", SERVER, "--dir", self.server])
         code, out = run(shlex.split(cmd)[1:] + ["--yes"])
         self.changed()
@@ -470,6 +513,21 @@ class LaterTest(LossBase):
                 os.remove(path)
             else:
                 self.write(path, old)
+
+    def test_folder_rules_come_from_both_files(self):
+        for name, rule in (("settings.json", "a"), ("settings.local.json", "b")):
+            self.write(os.path.join(self.server, ".claude", name),
+                       {"permissions": {"deny": [rule, "c", 5]}})
+        self.assertEqual(remote.deny_rules(self.server), ["b", "c", "a"])
+        self.assertEqual(remote.deny_rules(None), [])
+
+    def test_home_is_one_file(self):
+        """In ~ the project settings file is the user one, also through a link."""
+        self.deny(self.fx.path(".claude", "settings.json"))
+        link = os.path.join(self.fx.root, "home-link")
+        os.symlink(self.home, link)
+        self.start(link)
+        self.assertEqual(len(self.lines()), 1)
 
     def test_whole_server_rule_and_two_files(self):
         self.deny(self.fx.path(".claude", "settings.json"), ["mcp__" + SERVER, PREFIX + "*"])
@@ -515,7 +573,7 @@ class LaterTest(LossBase):
 
     def test_unreadable_files_say_nothing(self):
         for broken in ("{not json", "[1]", '{"permissions": {"deny": "x"}}',
-                       '{"permissions": []}'):
+                       '{"permissions": []}', '{"permissions": {"deny": 5}}'):
             self.write(self.fx.path(".claude", "settings.json"), broken)
             self.assertEqual(self.lines(), [], broken)
         for broken in ("garbage", json.dumps({"projects": {self.server: {
@@ -532,13 +590,13 @@ class LaterTest(LossBase):
         self.turn_off(self.server)
         self.deny(self.fx.path(".claude", "settings.json"))
         self.assertEqual(len(self.lines()), 2)
+        for cwd in (None, ""):     # its folder is not known: not cck's own folder
+            self.assertEqual(resolve.remote_off_lines(4242, cwd), [])
         # a claude typed inside a remote-control's shell has no bridge-spawn config
         self.start(self.server, [self.fx.claude_bin, "--resume", "x"])
         self.assertEqual(self.lines(), [])
         for pid in (None, resolve.UNKNOWN, 999999, True):
             self.assertEqual(resolve.remote_off_lines(pid, self.server), [])
-        self.assertEqual(resolve.remote_off_lines(4242, None), [])
-        self.assertEqual(resolve.remote_off_lines(4242, ""), [])
 
     def test_e_page_and_cck_sessions(self):
         self.start(self.home)
