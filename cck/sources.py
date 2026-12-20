@@ -1773,6 +1773,17 @@ def last_full_listing_time(transcript_path):
     return _read_listing(transcript_path)[2]
 
 
+# Records a process writes when it starts, before any message: a remote-control
+# session's bridge_status. They do not carry what it loaded, so they must not make
+# the old process's skill_listing count as this one's.
+_STARTUP_SUBTYPES = ("bridge_status",)
+
+
+def _startup_record(rec):
+    return (isinstance(rec, dict) and rec.get("type") == "system"
+            and rec.get("subtype") in _STARTUP_SUBTYPES)
+
+
 def _scan_last_time(path):
     newest = None
     with _open_checked(path, "rb") as f:
@@ -1784,6 +1795,8 @@ def _scan_last_time(path):
             lines = f.read().splitlines()[1 if size > chunk else 0:]
             for line in reversed(lines):
                 rec = _loads(line.decode("utf-8", "replace"))
+                if _startup_record(rec):
+                    continue
                 t = _iso_seconds(rec.get("timestamp")) if isinstance(rec, dict) else None
                 if t is not None:
                     return t

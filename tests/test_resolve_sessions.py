@@ -5,7 +5,10 @@ versions behind the current one, and the session tree."""
 import datetime
 import json
 import os
+import shutil
 import sys
+import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -772,6 +775,26 @@ class RestartedBeforeListingTest(ResolveTestBase):
         self.assertFalse(tui.session_attention(s))
         self.assertIn(tui.RELISTING_SHORT, tui.session_facts(s, None))
         self.assertIs(d.diffs, M.UNKNOWN)
+
+    def test_bridge_status_since_start_is_not_a_message(self):
+        # a remote-control session writes bridge_status when it starts: still the
+        # old process's listing, so not "needs a restart" after every restart
+        s = self.home()
+        last = sources.last_record_time(s.transcript)
+        start = last + 60
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(start + 2)) + ".000Z"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        copy = os.path.join(tmp, os.path.basename(s.transcript))
+        shutil.copyfile(s.transcript, copy)
+        with open(copy, "a") as f:
+            f.write(json.dumps({"type": "system", "subtype": "bridge_status",
+                                "isMeta": False, "timestamp": stamp}) + "\n")
+        s.transcript = copy
+        s.started_at_ms = int(start * 1000)
+        resolve.session_diff(s)
+        self.assertTrue(s.relisting)
+        self.assertIs(s.pending, M.UNKNOWN)
 
     def test_written_since_start_is_compared(self):
         # A resume records only what changed (2.1.339), not a new full listing:
