@@ -3808,13 +3808,18 @@ class App:
         self.overlay = ("restart " + names, lines)
         self.session_restart_plan = [self._restart_entry(plan, under)]
 
+    def _listed_sessions(self):
+        """The sessions as the left pane shows them: a refreshed list keeps the last
+        diffs until its own are made, so A follows the ! marks."""
+        return _with_stale_diffs(self.sessions, self.details)
+
     def _restart_needed(self):
         """The listed sessions a restart would change (the ! ones)."""
-        return restarts.needed(self.sessions, loading=self.details is None)
+        return restarts.needed(self._listed_sessions(), loading=self.details is None)
 
     def _ask_restart_all(self):
         """A: restart every idle session a restart would change, after y."""
-        p = restarts.plan_all(self.sessions, self.details is None)
+        p = restarts.plan_all(self._listed_sessions(), self.details is None)
         if not p["need"]:
             self.status = ("no session needs a restart" + (
                 " (still checking %d)" % len(p["checking"]) if p["checking"] else ""))

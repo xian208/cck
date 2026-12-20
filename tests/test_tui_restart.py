@@ -1,4 +1,5 @@
 """R restarts cck; the keys line says R once cck's own files changed."""
+import dataclasses
 import os
 import re
 import subprocess
@@ -249,6 +250,26 @@ class RestartAllTest(Base):
         self.assertIsNone(self.app.overlay)
         self.assertIn("would lose work: %s (unsent text in its input box)"
                       % resolve.session_display(a), self.app.status)
+
+    def test_refreshed_list_keeps_A_with_the_last_diffs(self):
+        """A new session list arrives before its diffs: the ! stays, and so does A."""
+        a = self.ss[0]
+        a.pending = dict(NONE, **{"+": 1})
+        a.mcp_restart = ["github"]
+        self.app.sessions = [dataclasses.replace(x, pending=UNKNOWN, pending_agents=None,
+                                                 mcp_restart=None, plugin_restart=None)
+                             for x in self.ss]
+        self.assertTrue(tui.left_items([], tui._with_stale_diffs(
+            self.app.sessions, self.app.details), "/h")[-len(self.ss)]["attention"])
+        self.assertIn("A restart all !", self.app.keys_text(W))
+        self.press_A()
+        text = "\n".join(self.app.overlay[1])
+        self.assertIn("Restart 1 session?", text)
+        self.assertRegex(text, re.escape(resolve.session_display(a))
+                         + r" +adds 1 skill · drops 1 MCP server\n")
+        with mock.patch.object(remote, "restart", return_value=None) as run:
+            self.app.handle_key("y")
+        self.assertEqual([c[0][0]["pid"] for c in run.call_args_list], [1000 + a.pid])
 
     def test_while_loading_only_the_version_counts(self):
         self.ss[0].pending = dict(NONE, **{"+": 2})
